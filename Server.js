@@ -1,7 +1,117 @@
 
 // ============================================================================
-// --- RANKED ELO ENGINE, K-FACTOR TUNING & SOFTMAX EVAL BAR ---
+// --- RANKED ELO ENGINE, K-FACTOR TUNING & COUNTERFACTUAL EVAL ENGINE ---
 // ============================================================================
+
+const MAX_REPLAY_TURNS = 250;
+const MAX_REPLAY_CACHE_SIZE = 30;
+const MAX_PLAYER_PROFILE_CACHE = 200;
+const PLAYER_PROFILE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+/** Bounded LRU cache for finished matches + replays (0 Firestore reads). */
+const recentReplaysCache = new Map();
+/** Bounded LRU cache for live player profiles/cosmetics (0 redundant Firestore reads). */
+const playerProfileCache = new Map();
+
+function cacheReplayLru(matchId, payload) {
+  if (!matchId || !payload) return;
+  if (recentReplaysCache.has(matchId)) recentReplaysCache.delete(matchId);
+  recentReplaysCache.set(matchId, payload);
+  while (recentReplaysCache.size > MAX_REPLAY_CACHE_SIZE) {
+    const oldestKey = recentReplaysCache.keys().next().value;
+    recentReplaysCache.delete(oldestKey);
+  }
+}
+
+function getCachedReplayLru(matchId) {
+  if (!matchId || !recentReplaysCache.has(matchId)) return null;
+  const entry = recentReplaysCache.get(matchId);
+  recentReplaysCache.delete(matchId);
+  recentReplaysCache.set(matchId, entry);
+  return entry;
+}
+
+function cachePlayerProfile(uid, profile) {
+  if (!uid || !profile) return;
+  if (playerProfileCache.has(uid)) playerProfileCache.delete(uid);
+  playerProfileCache.set(uid, { ...profile, cachedAt: Date.now() });
+  while (playerProfileCache.size > MAX_PLAYER_PROFILE_CACHE) {
+    const oldestKey = playerProfileCache.keys().next().value;
+    playerProfileCache.delete(oldestKey);
+  }
+}
+
+function getCachedPlayerProfile(uid) {
+  if (!uid || !playerProfileCache.has(uid)) return null;
+  const entry = playerProfileCache.get(uid);
+  if (Date.now() - (entry.cachedAt || 0) > PLAYER_PROFILE_CACHE_TTL_MS) {
+    playerProfileCache.delete(uid);
+    return null;
+  }
+  playerProfileCache.delete(uid);
+  playerProfileCache.set(uid, entry);
+  return entry;
+}
+
+function round1(value) {
+  return Math.round((Number(value) || 0) * 10) / 10;
+}
+
+function compactCard(card) {
+  if (!card) return null;
+  return {
+    id: card.id,
+    suit: String(card.suit ?? card.shape ?? '').toLowerCase(),
+    value: Number(card.value ?? card.number),
+  };
+}
+
+function isLegalWhotCard(card, topCard, activeSuit, pendingPenalty = 0, penaltyType = null) {
+  if (!card) return false;
+  const val = Number(card.value ?? card.number);
+  const suit = String(card.suit ?? card.shape ?? '').toLowerCase();
+  const isWild = card.isWild === true || val === 20 || suit === 'whot';
+
+  if (pendingPenalty > 0) {
+    if (penaltyType === 'two') return val === 2;
+    if (penaltyType === 'three') return val === 5;
+    return false;
+  }
+
+  if (isWild) return true;
+  if (!topCard) return true;
+  const requiredSuit = activeSuit ? String(activeSuit).toLowerCase() : null;
+  const topVal = Number(topCard.value ?? topCard.number);
+  const topSuit = String(topCard.suit ?? topCard.shape ?? '').toLowerCase();
+  if (requiredSuit && requiredSuit !== 'whot') {
+    return suit === requiredSuit || val === topVal;
+  }
+  return suit === topSuit || val === topVal;
+}
+
+function hasGuaranteedWinningChain(hand, topCard, activeSuit) {
+  if (!Array.isArray(hand) || hand.length === 0) return true;
+  if (hand.length === 1) {
+    return isLegalWhotCard(hand[0], topCard, activeSuit, 0, null);
+  }
+  if (hand.length > 4) return false;
+
+  // Check if player can chain Hold On (1) cards and finish with 0 cards on this same turn.
+  const holdOns = hand.filter((c) => Number(c?.value ?? c?.number) === 1);
+  if (holdOns.length === 0) return false;
+  if (holdOns.length < hand.length - 1) return false;
+
+  const nonHoldOn = hand.find((c) => Number(c?.value ?? c?.number) !== 1);
+  if (!nonHoldOn) {
+    return holdOns.some((h) => isLegalWhotCard(h, topCard, activeSuit, 0, null));
+  }
+  const starterHoldOn = holdOns.find((h) => isLegalWhotCard(h, topCard, activeSuit, 0, null));
+  if (!starterHoldOn) return false;
+  const finVal = Number(nonHoldOn.value ?? nonHoldOn.number);
+  const finSuit = String(nonHoldOn.suit ?? nonHoldOn.shape ?? '').toLowerCase();
+  if (finVal === 20 || finSuit === 'whot') return true;
+  return holdOns.some((h) => String(h.suit ?? h.shape ?? '').toLowerCase() === finSuit);
+}
 
 // 1. Dynamic K-Factor Tuning based on matches played and current rating
 function getKFactor(matchesPlayed = 0, rating = 1200) {
@@ -29,6 +139,7 @@ function calculatePairwiseEloDeltas(players, winnerUid, isBotMatch = false) {
 
       // Bot Cap Rule: Stop gaining Elo against bots above 1300 rating
       if (isBotMatch && r1 >= 1300 && p1.uid === winnerUid) continue;
+      if (isBotMatch && r2 >= 1300 && p2.uid === winnerUid) continue;
 
       const k1 = getKFactor(p1.matchesPlayed || 0, r1);
       const k2 = getKFactor(p2.matchesPlayed || 0, r2);
@@ -57,55 +168,152 @@ function calculatePairwiseEloDeltas(players, winnerUid, isBotMatch = false) {
   return deltas;
 }
 
-// 3. Turn-by-Turn Win Probability ("Eval Bar") using Softmax
-function calculateTurnWinProbability(players, handsByUid, topCard, activeSuit) {
+function normalizeProbabilitiesTo100(rawEntries) {
+  const probabilities = {};
+  let sumTenths = 0;
+  let maxUid = null;
+  let maxVal = -1;
+
+  for (const [uid, pct] of rawEntries) {
+    const tenths = Math.max(0, Math.round(pct * 10));
+    probabilities[uid] = tenths;
+    sumTenths += tenths;
+    if (tenths > maxVal) {
+      maxVal = tenths;
+      maxUid = uid;
+    }
+  }
+
+  if (maxUid !== null && sumTenths !== 1000) {
+    probabilities[maxUid] = Math.max(0, probabilities[maxUid] + (1000 - sumTenths));
+  }
+
+  for (const uid of Object.keys(probabilities)) {
+    probabilities[uid] = probabilities[uid] / 10;
+  }
+  return probabilities;
+}
+
+// 3. Turn-by-Turn Win Probability ("Eval Bar") — Fast O(N), Nigerian Whot aware, sums to 100%
+function calculateTurnWinProbability(players, handsByUid, topCard, activeSuit, context = {}) {
   if (!players || !players.length) return {};
 
+  const currentTurnUid = context.currentTurnUid || null;
+  const pendingPenalty = Number(context.pendingPenalty) || 0;
+  const penaltyType = context.penaltyType || null;
+  const n = players.length;
+
+  // Immediate win check (0 cards in hand)
+  const zeroCardWinner = players.find((p) => (handsByUid?.[p.uid] || []).length === 0);
+  if (zeroCardWinner) {
+    return Object.fromEntries(players.map((p) => [p.uid, p.uid === zeroCardWinner.uid ? 100 : 0]));
+  }
+
+  // Immediate lethal / guaranteed Hold-On chain check on active player's turn
+  if (currentTurnUid && pendingPenalty === 0) {
+    const activeHand = handsByUid?.[currentTurnUid] || [];
+    if (hasGuaranteedWinningChain(activeHand, topCard, activeSuit)) {
+      const lethalPct = activeHand.length === 1 ? 98.0 : 95.5;
+      const remainder = round1(100 - lethalPct);
+      const others = players.filter((p) => p.uid !== currentTurnUid);
+      const perOther = others.length ? remainder / others.length : 0;
+      return normalizeProbabilitiesTo100(
+        players.map((p) => [p.uid, p.uid === currentTurnUid ? lethalPct : perOther])
+      );
+    }
+  }
+
+  // Average hand size for Elo prior decay
+  let totalCards = 0;
+  players.forEach((p) => { totalCards += (handsByUid?.[p.uid] || []).length; });
+  const avgHandSize = totalCards / Math.max(1, n);
+  const eloWeight = Math.min(1, avgHandSize / 6);
+
   const scores = {};
-  
-  players.forEach(p => {
+  let maxScore = -Infinity;
+
+  players.forEach((p) => {
     const hand = (handsByUid && handsByUid[p.uid]) ? handsByUid[p.uid] : [];
     const handSize = hand.length;
-    
-    // 40% Weight: Fewer cards = higher win probability
-    let score = (15 - handSize) * 8;
+    const isActiveTurn = p.uid === currentTurnUid;
 
-    // 35% Weight: Hand value & special tactical cards
-    hand.forEach(c => {
-      const val = c ? (c.value || c.number) : 0;
-      if (val === 20 || c?.suit === 'whot') score += 15; // Wild Whot 20
-      else if (val === 2 || val === 5) score += 10;     // Pick 2 / Pick 3 Penalties
-      else if (val === 1 || val === 8) score += 6;      // Hold On / Suspension Control
-      else if (val === 14) score += 5;                  // General Market
-      
-      // 15% Weight: Playable matching cards
-      if (activeSuit && c?.suit === activeSuit) score += 4;
-      else if (topCard && (c?.suit === topCard.suit || val === topCard.value)) score += 4;
-    });
+    // Pending penalty awareness: if targeted player cannot defend, bake incoming draw into effective hand size
+    let effectiveHandSize = handSize;
+    let penaltyDefenseBonus = 0;
+    if (isActiveTurn && pendingPenalty > 0) {
+      const canDefend = hand.some((c) => {
+        const val = Number(c?.value ?? c?.number);
+        return penaltyType === 'two' ? val === 2 : val === 5;
+      });
+      if (!canDefend) {
+        effectiveHandSize += pendingPenalty;
+      } else {
+        penaltyDefenseBonus = 4.5;
+      }
+    }
 
-    // 10% Weight: Pre-match Elo skill execution factor
+    // 1. Non-linear effective hand size curve (2 -> 1 much heavier than 8 -> 7)
+    let sizeScore;
+    if (effectiveHandSize <= 1) sizeScore = 76;
+    else if (effectiveHandSize === 2) sizeScore = 50;
+    else if (effectiveHandSize === 3) sizeScore = 34;
+    else if (effectiveHandSize === 4) sizeScore = 23;
+    else sizeScore = Math.max(-35, 23 - (effectiveHandSize - 4) * 5.2);
+
+    // 2. Special tactical cards + suit playability + longest suit run
+    let specialScore = 0;
+    let playableCount = 0;
+    const suitCounts = {};
+
+    for (let i = 0; i < hand.length; i += 1) {
+      const c = hand[i];
+      if (!c) continue;
+      const val = Number(c.value ?? c.number);
+      const suit = String(c.suit ?? c.shape ?? '').toLowerCase();
+
+      if (val === 20 || suit === 'whot') specialScore += 9;
+      else if (val === 5) specialScore += 6.5;
+      else if (val === 2) specialScore += 5;
+      else if (val === 14) specialScore += 4.5;
+      else if (val === 1) specialScore += 4.5;
+      else if (val === 8) specialScore += 4;
+
+      if (suit && suit !== 'whot') {
+        suitCounts[suit] = (suitCounts[suit] || 0) + 1;
+      }
+      if (isLegalWhotCard(c, topCard, activeSuit, isActiveTurn ? pendingPenalty : 0, isActiveTurn ? penaltyType : null)) {
+        playableCount += 1;
+      }
+    }
+
+    // Dampen special card hoarding when hand is very large
+    const specialCap = Math.min(28, specialScore * (effectiveHandSize <= 5 ? 1 : 0.75));
+    const longestSuitRun = Object.values(suitCounts).reduce((mx, cnt) => Math.max(mx, cnt), 0);
+    const suitControlScore = Math.min(10, playableCount * 2.6) + Math.min(10, longestSuitRun * 1.9);
+    const turnInitiative = isActiveTurn && pendingPenalty === 0 ? 3.5 : 0;
+
+    // 3. Decaying pre-match Elo skill prior
     const rating = typeof p.rating === 'number' ? p.rating : 1200;
-    score += (rating - 1200) / 50;
+    const eloPrior = ((rating - 1200) / 80) * eloWeight;
 
-    scores[p.uid] = Math.max(1, score);
+    const total = sizeScore + specialCap + suitControlScore + turnInitiative + penaltyDefenseBonus + eloPrior;
+    scores[p.uid] = total;
+    if (total > maxScore) maxScore = total;
   });
 
-  // Softmax Conversion to Win Percentages (Sum = 100%)
+  // Numerically stable Softmax conversion -> sums to exactly 100.0%
+  const temperature = 13;
   const expScores = {};
   let expSum = 0;
-  
-  Object.keys(scores).forEach(uid => {
-    const exp = Math.exp(scores[uid] / 12);
-    expScores[uid] = exp;
+  players.forEach((p) => {
+    const exp = Math.exp((scores[p.uid] - maxScore) / temperature);
+    expScores[p.uid] = exp;
     expSum += exp;
   });
 
-  const probabilities = {};
-  Object.keys(scores).forEach(uid => {
-    probabilities[uid] = Math.round((expScores[uid] / Math.max(1, expSum)) * 100);
-  });
-
-  return probabilities;
+  return normalizeProbabilitiesTo100(
+    players.map((p) => [p.uid, (expScores[p.uid] / Math.max(1e-9, expSum)) * 100])
+  );
 }
 
 // Helper: Get Rank Tier Title & Theme Color
@@ -121,46 +329,154 @@ function getRankTierInfo(rating = 1200) {
 
 
 // ============================================================================
-// --- PLAYSTYLE MATRIX & ACHIEVEMENTS ENGINE ---
+// --- PLAYSTYLE MATRIX, ACCURACY & TURNING POINTS ENGINE ---
 // ============================================================================
 
-// Evaluate playstyle from turn event log at match end
-function evaluateMatchPlaystyle(turns = [], winnerUid) {
+function computePlayerAccuracy(evaluatedTurns) {
+  const nonForced = evaluatedTurns.filter((t) => t.evaluation && t.evaluation.grade !== 'forced');
+  if (!nonForced.length) return 100;
+  const gradeWeights = { best: 100, great: 100, good: 82, inaccuracy: 48, blunder: 0 };
+  let totalScore = 0;
+  for (const t of nonForced) {
+    const base = gradeWeights[t.evaluation.grade] ?? 75;
+    const lossPenalty = Math.min(12, Math.max(0, -(t.evaluation.scoreDelta || 0)) * 0.6);
+    totalScore += Math.max(0, base - lossPenalty);
+  }
+  return Math.max(0, Math.min(100, Math.round(totalScore / nonForced.length)));
+}
+
+// Evaluate playstyle, accuracy, breakdowns & key turning points at match end
+function evaluateMatchPlaystyle(turns = [], players = [], winnerUid = null) {
   const stats = {};
+  const playerList = Array.isArray(players) ? players : [];
 
-  turns.forEach(t => {
-    if (!t.actorUid) return;
-    if (!stats[t.actorUid]) {
-      stats[t.actorUid] = { penaltiesPlayed: 0, penaltyDefenses: 0, controlsPlayed: 0, shapeChanges: 0, totalTurns: 0 };
-    }
-    const s = stats[t.actorUid];
-    s.totalTurns++;
-
-    const val = t.card ? (t.card.value || t.card.number) : 0;
-    if (val === 2 || val === 5) s.penaltiesPlayed++;
-    if (val === 1 || val === 8) s.controlsPlayed++;
-    if (t.actionType === 'play_whot' || t.requestedShape) s.shapeChanges++;
-    if (t.grade === 'great' && (val === 2 || val === 5)) s.penaltyDefenses++;
-  });
-
-  const playstyleResults = {};
-  Object.keys(stats).forEach(uid => {
-    const s = stats[uid];
-    const tags = [];
-    if (s.penaltiesPlayed >= 3) tags.push('Aggressor');
-    if (s.penaltyDefenses >= 2) tags.push('Defender');
-    if (s.controlsPlayed >= 3) tags.push('Controller');
-    if (s.shapeChanges >= 3) tags.push('Chaos Agent');
-    if (tags.length === 0) tags.push('Balanced');
-
-    playstyleResults[uid] = {
-      primaryStyle: tags[0],
-      secondaryStyle: tags[1] || 'Tactician',
-      tags
+  playerList.forEach((p) => {
+    stats[p.uid] = {
+      uid: p.uid,
+      name: p.name,
+      penaltiesPlayed: 0,
+      penaltyDefenses: 0,
+      penaltyAbsorbed: 0,
+      controlsPlayed: 0,
+      shapeChanges: 0,
+      totalTurns: 0,
+      evaluatedTurns: [],
+      breakdown: { best: 0, great: 0, good: 0, forced: 0, inaccuracy: 0, blunder: 0 },
     };
   });
 
-  return playstyleResults;
+  turns.forEach((t) => {
+    const uid = t.actorUid;
+    if (!uid || t.actionType === 'initial_deal') return;
+    if (!stats[uid]) {
+      stats[uid] = {
+        uid,
+        name: t.actorName || 'Player',
+        penaltiesPlayed: 0,
+        penaltyDefenses: 0,
+        penaltyAbsorbed: 0,
+        controlsPlayed: 0,
+        shapeChanges: 0,
+        totalTurns: 0,
+        evaluatedTurns: [],
+        breakdown: { best: 0, great: 0, good: 0, forced: 0, inaccuracy: 0, blunder: 0 },
+      };
+    }
+    const s = stats[uid];
+    s.totalTurns += 1;
+
+    const card = t.cardPlayed || t.card;
+    const val = card ? Number(card.value ?? card.number) : 0;
+    if (val === 2 || val === 5 || val === 14) s.penaltiesPlayed += 1;
+    if (val === 1 || val === 8) s.controlsPlayed += 1;
+    if (t.actionType === 'call_whot' || t.actionType === 'whot' || t.declaredSuit || t.requestedShape || val === 20) s.shapeChanges += 1;
+    if (t.actionType === 'draw_card' && (t.cardsDrawnCount || 0) > 1) s.penaltyAbsorbed += 1;
+
+    if (t.evaluation?.grade) {
+      s.evaluatedTurns.push(t);
+      if (Object.hasOwn(s.breakdown, t.evaluation.grade)) {
+        s.breakdown[t.evaluation.grade] += 1;
+      }
+      if ((t.evaluation.grade === 'great' || t.evaluation.grade === 'best') && (val === 2 || val === 5) && /defend|counter|stack/i.test(t.evaluation.reason || '')) {
+        s.penaltyDefenses += 1;
+      }
+    }
+  });
+
+  const playstyleResults = {};
+  Object.keys(stats).forEach((uid) => {
+    const s = stats[uid];
+    const accuracy = computePlayerAccuracy(s.evaluatedTurns);
+    const denom = Math.max(1, s.totalTurns);
+    const penaltiesRate = s.penaltiesPlayed / denom;
+    const controlsRate = s.controlsPlayed / denom;
+    const shapeRate = s.shapeChanges / denom;
+    const nonForcedMoves = s.evaluatedTurns.filter((t) => t.evaluation.grade !== 'forced').length;
+
+    const tags = [];
+    if (accuracy >= 85 && s.breakdown.blunder === 0 && nonForcedMoves >= 3) tags.push('Tactician');
+    if (s.penaltiesPlayed >= 2 && penaltiesRate >= 0.22) tags.push('Aggressor');
+    if (s.penaltyDefenses >= 1 && (s.penaltyDefenses >= 2 || s.penaltyAbsorbed === 0)) tags.push('Defender');
+    if (s.controlsPlayed >= 2 && controlsRate >= 0.2) tags.push('Controller');
+    if (s.shapeChanges >= 2 && shapeRate >= 0.16) tags.push('Chaos Agent');
+    if (tags.length === 0) tags.push('Balanced');
+
+    const worstTurn = [...s.evaluatedTurns]
+      .filter((t) => t.evaluation.grade === 'blunder' || t.evaluation.grade === 'inaccuracy')
+      .sort((a, b) => (a.evaluation.scoreDelta || 0) - (b.evaluation.scoreDelta || 0))[0];
+    const bestTurn = [...s.evaluatedTurns]
+      .filter((t) => t.evaluation.grade === 'great' || t.evaluation.grade === 'best')
+      .sort((a, b) => (b.winProbDelta || 0) - (a.winProbDelta || 0))[0];
+
+    let coachTip = 'Solid discipline across the table. Keep tracking suit distribution and saving Whot 20s for late-game control.';
+    if (worstTurn) {
+      coachTip = `Turn ${worstTurn.turnIndex}: ${worstTurn.evaluation.reason}`;
+    } else if (bestTurn && uid === winnerUid) {
+      coachTip = `Clean finish (${accuracy}% accuracy). Key moment on Turn ${bestTurn.turnIndex}: ${bestTurn.evaluation.reason}`;
+    } else if (bestTurn) {
+      coachTip = `${accuracy}% move accuracy. Highlight on Turn ${bestTurn.turnIndex}: ${bestTurn.evaluation.reason}`;
+    }
+
+    const insights = s.evaluatedTurns
+      .filter((t) => t.evaluation?.reason && ['great', 'inaccuracy', 'blunder'].includes(t.evaluation.grade))
+      .slice(0, 5)
+      .map((t) => `Move ${t.turnIndex}: ${t.evaluation.reason}`);
+
+    playstyleResults[uid] = {
+      uid,
+      name: s.name,
+      accuracy,
+      evaluatedMoves: nonForcedMoves,
+      breakdown: s.breakdown,
+      primaryStyle: tags[0],
+      secondaryStyle: tags[1] || (tags[0] === 'Tactician' ? 'Balanced' : 'Tactician'),
+      tags,
+      coachTip,
+      insights,
+    };
+  });
+
+  // Top 1–3 turning points by |winProbDelta|
+  const turningPoints = turns
+    .filter((t) => t.actionType !== 'initial_deal' && typeof t.winProbDelta === 'number' && Math.abs(t.winProbDelta) >= 3)
+    .sort((a, b) => Math.abs(b.winProbDelta || 0) - Math.abs(a.winProbDelta || 0))
+    .slice(0, 3)
+    .map((t) => ({
+      turnIndex: t.turnIndex,
+      actorUid: t.actorUid,
+      actorName: t.actorName || 'Player',
+      actionType: t.actionType,
+      winProbBefore: t.winProbBefore,
+      winProbAfter: t.winProbAfter,
+      winProbDelta: t.winProbDelta,
+      grade: t.evaluation?.grade || null,
+      reason: t.evaluation?.reason || '',
+    }));
+
+  return {
+    players: playstyleResults,
+    turningPoints,
+  };
 }
 
 // Add SQLite columns for ratings and playstyles if missing
@@ -197,12 +513,9 @@ function calculateSeededElo(wins = 0, losses = 0) {
 function seedLegacyPlayersInSqlite() {
   if (!sqliteDb) return;
   try {
-    // Add rating column if not exists
     try {
       sqliteDb.exec('ALTER TABLE players ADD COLUMN rating INTEGER DEFAULT 1200;');
-    } catch (e) {
-      // Column already exists
-    }
+    } catch (e) {}
 
     const unseeded = sqliteDb.prepare('SELECT uid, wins, losses, rating FROM players WHERE rating = 1200 OR rating IS NULL').all();
     if (unseeded.length > 0) {
@@ -223,7 +536,6 @@ function seedLegacyPlayersInSqlite() {
   }
 }
 
-// Call seeding after SQLite init
 setTimeout(() => {
   seedLegacyPlayersInSqlite();
 }, 3000);
@@ -268,7 +580,7 @@ try {
     );
   `);
   for (const column of ['roomId TEXT', 'mode TEXT', 'playersJson TEXT', 'participantUidsJson TEXT', 'status TEXT', 'resultType TEXT', 'settingsJson TEXT', 'startedAt TEXT', 'endedAt TEXT', 'durationSec INTEGER DEFAULT 0', 'totalMoves INTEGER DEFAULT 0', 'analysisJson TEXT', 'finalSummaryJson TEXT']) {
-    try { sqliteDb.exec(`ALTER TABLE matches ADD COLUMN ${column}`); } catch (_) { /* Existing local database already has this column. */ }
+    try { sqliteDb.exec(`ALTER TABLE matches ADD COLUMN ${column}`); } catch (_) {}
   }
   console.log('Local SQLite match store initialized successfully.');
 } catch (err) {
@@ -280,9 +592,13 @@ function sqlitePersistReplay(match, turns) {
   if (!USE_SQLITE_MATCHES || !sqliteDb) return false;
   sqliteDb.transaction(() => {
     sqliteDb.prepare(`INSERT OR REPLACE INTO matches (id, winner, playedAt, roomId, mode, playersJson, participantUidsJson, status, resultType, settingsJson, startedAt, endedAt, durationSec, totalMoves, analysisJson, finalSummaryJson) VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(match.id, match.winnerUid, match.roomId, match.mode, JSON.stringify(match.players), JSON.stringify(match.participantUids), match.status, match.resultType, JSON.stringify(match.settings), match.startedAt, match.endedAt, match.durationSec, match.totalMoves, JSON.stringify(match.analysisReports), JSON.stringify(match.finalSummary));
+      .run(match.id, match.winnerUid, match.roomId, match.mode, JSON.stringify(match.players), JSON.stringify(match.participantUids), match.status, match.resultType, JSON.stringify(match.settings), match.startedAt, match.endedAt, match.durationSec, match.totalMoves, JSON.stringify(match.matchAnalysis || match.analysisReports || {}), JSON.stringify(match.finalSummary || {}));
     const insertTurn = sqliteDb.prepare('INSERT OR REPLACE INTO turns (matchId, turnNumber, payloadJson, timestamp) VALUES (?, ?, ?, ?)');
-    for (const turn of turns) insertTurn.run(match.id, turn.turnNumber, JSON.stringify(turn), turn.timestamp || new Date().toISOString());
+    for (const turn of turns) {
+      const idx = turn.turnIndex ?? turn.turnNumber ?? 0;
+      const iso = turn.ts ? new Date(turn.ts).toISOString() : (turn.timestamp || new Date().toISOString());
+      insertTurn.run(match.id, idx, JSON.stringify(turn), iso);
+    }
   })();
   return true;
 }
@@ -293,7 +609,29 @@ function sqliteReadReplay(matchId) {
   const row = sqliteDb.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
   if (!row) return null;
   const parse = (value, fallback) => { try { return value ? JSON.parse(value) : fallback; } catch { return fallback; } };
-  return { match: { id: row.id, roomId: row.roomId, mode: row.mode, players: parse(row.playersJson, []), participantUids: parse(row.participantUidsJson, []), winnerUid: row.winner, status: row.status, resultType: row.resultType, settings: parse(row.settingsJson, {}), startedAt: row.startedAt, endedAt: row.endedAt, durationSec: row.durationSec, totalMoves: row.totalMoves, analysisReports: parse(row.analysisJson, []), finalSummary: parse(row.finalSummaryJson, {}) }, turns: sqliteDb.prepare('SELECT payloadJson FROM turns WHERE matchId = ? ORDER BY turnNumber ASC').all(matchId).map((turn) => parse(turn.payloadJson, {})) };
+  const parsedAnalysis = parse(row.analysisJson, {});
+  const isLegacyArray = Array.isArray(parsedAnalysis);
+  return {
+    match: {
+      id: row.id,
+      roomId: row.roomId,
+      mode: row.mode,
+      players: parse(row.playersJson, []),
+      participantUids: parse(row.participantUidsJson, []),
+      winnerUid: row.winner,
+      status: row.status,
+      resultType: row.resultType,
+      settings: parse(row.settingsJson, {}),
+      startedAt: row.startedAt,
+      endedAt: row.endedAt,
+      durationSec: row.durationSec,
+      totalMoves: row.totalMoves,
+      matchAnalysis: isLegacyArray ? null : parsedAnalysis,
+      analysisReports: isLegacyArray ? parsedAnalysis : Object.values(parsedAnalysis?.players || {}),
+      finalSummary: parse(row.finalSummaryJson, {}),
+    },
+    turns: sqliteDb.prepare('SELECT payloadJson FROM turns WHERE matchId = ? ORDER BY turnNumber ASC').all(matchId).map((turn) => parse(turn.payloadJson, {})),
+  };
 }
 
 // Statement Caching Helper (Prevents C++ Destructor GC crashes)
@@ -326,11 +664,29 @@ function sqliteUpsertPlayer(uid, name, photoURL = '', wins = 0, losses = 0) {
   }
 }
 
-function sqliteRecordMatch(id, winner) {
+function sqliteRecordMatch(id, winner, metadata = {}) {
   if (!sqliteDb || !id) return;
-  const stmt = getPreparedStmt('INSERT OR REPLACE INTO matches (id, winner) VALUES (?, ?)');
+  const stmt = getPreparedStmt(`
+    INSERT OR IGNORE INTO matches (id, winner, roomId, mode, playersJson, participantUidsJson, status, resultType, totalMoves, durationSec, startedAt, endedAt)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
   if (stmt) {
-    try { stmt.run(id, winner || 'Unknown'); } catch (e) {}
+    try {
+      stmt.run(
+        id,
+        winner || null,
+        metadata.roomId || null,
+        metadata.mode || 'online',
+        metadata.players ? JSON.stringify(metadata.players) : '[]',
+        metadata.participantUids ? JSON.stringify(metadata.participantUids) : '[]',
+        metadata.status || 'ended',
+        metadata.resultType || 'normal',
+        metadata.totalMoves || 0,
+        metadata.durationSec || 0,
+        metadata.startedAt || null,
+        metadata.endedAt || null,
+      );
+    } catch (e) {}
   }
 }
 
@@ -343,52 +699,34 @@ function sqliteLogAudit(event, details) {
 }
 // ============================================================================
 
-// Safe Historical Firestore Sync (Transaction Batching)
+// Throttled Startup Firestore Sync (Capped at 20 recent matches metadata-only to protect free-tier reads)
 async function syncHistoricalDataFromFirestore() {
   if (!USE_SQLITE_MATCHES || !sqliteDb || typeof db === 'undefined' || !db) return;
-  
-  try {
-    const usersSnapshot = await db.collection('users').get();
-    let userCount = 0;
-    
-    // Run inside SQLite Transaction to prevent GC Statement locks
-    const syncUsersTx = sqliteDb.transaction((docs) => {
-      docs.forEach(doc => {
-        const data = doc.data();
-        sqliteUpsertPlayer(doc.id, data.displayName || 'Player', data.photoURL || '', data.wins || 0, data.losses || 0);
-        userCount++;
-      });
-    });
-
-    syncUsersTx(usersSnapshot.docs);
-    console.log(`[OK] Synced ${userCount} past players from Firestore to local SQLite!`);
-  } catch (err) {
-    console.warn('[WARN] Firestore player sync notice:', err.message || err);
-  }
 
   try {
-    const matchesSnapshot = await db.collection('matches').orderBy('playedAt', 'desc').limit(100).get();
+    const matchesSnapshot = await db.collection('matches').orderBy('playedAt', 'desc').limit(20).get();
     let matchCount = 0;
 
     const syncMatchesTx = sqliteDb.transaction((docs) => {
       docs.forEach(doc => {
         const data = doc.data();
-        const playedAtStr = data.playedAt ? (data.playedAt.toDate ? data.playedAt.toDate().toISOString() : data.playedAt) : new Date().toISOString();
-        sqliteRecordMatch(doc.id, data.winnerUid || data.winner || 'Unknown');
+        sqliteRecordMatch(doc.id, data.winnerUid || data.winner || null, data);
         matchCount++;
       });
     });
 
     syncMatchesTx(matchesSnapshot.docs);
-    console.log(`[OK] Synced ${matchCount} past matches from Firestore to local SQLite!`);
+    console.log(`[OK] Synced ${matchCount} recent match metadata records from Firestore to local SQLite (lazy replay mode).`);
   } catch (err) {
     console.warn('[WARN] Firestore match sync notice: Using existing SQLite records.');
   }
 }
 
-setTimeout(() => {
-  syncHistoricalDataFromFirestore();
-}, 5000);
+if (USE_SQLITE_MATCHES) {
+  setTimeout(() => {
+    void syncHistoricalDataFromFirestore();
+  }, 5000);
+}
 // ============================================================================
 
 
@@ -414,49 +752,6 @@ function isAdminEmail(email) {
   if (!list.includes('vironrazia01@gmail.com')) list.push('vironrazia01@gmail.com');
   return list.includes(target);
 }
-
-
-
-
-// Helper Functions
-function sqliteUpsertPlayer(uid, name, photoURL = '', wins = 0, losses = 0) {
-  if (!sqliteDb || !uid) return;
-  try {
-    const stmt = sqliteDb.prepare(`
-      INSERT INTO players (uid, name, photoURL, wins, losses, lastSeen)
-      VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(uid) DO UPDATE SET
-        name = COALESCE(NULLIF(excluded.name, ''), players.name),
-        photoURL = COALESCE(NULLIF(excluded.photoURL, ''), players.photoURL),
-        wins = MAX(players.wins, excluded.wins),
-        losses = MAX(players.losses, excluded.losses),
-        lastSeen = CURRENT_TIMESTAMP
-    `);
-    stmt.run(uid, name || 'Player', photoURL || '', wins || 0, losses || 0);
-  } catch (e) {}
-}
-
-function sqliteRecordMatch(id, winner) {
-  if (!sqliteDb || !id) return;
-  try {
-    const stmt = sqliteDb.prepare('INSERT OR REPLACE INTO matches (id, winner) VALUES (?, ?)');
-    stmt.run(id, winner || 'Unknown');
-  } catch (e) {}
-}
-
-function sqliteLogAudit(event, details) {
-  if (!sqliteDb) return;
-  try {
-    const stmt = sqliteDb.prepare('INSERT INTO audit_logs (event, details) VALUES (?, ?)');
-    stmt.run(event, typeof details === 'string' ? details : JSON.stringify(details));
-  } catch (e) {}
-}
-
-// Startup Firestore Hydration / Background Sync
-// Trigger background sync 5s after startup
-setTimeout(() => {
-  syncHistoricalDataFromFirestore();
-}, 5000);
 // ============================================================================
 
 
@@ -932,220 +1227,430 @@ function auditAdminAction(actor, action, target, meta = {}) {
     });
 }
 
-function evaluateReplayAction(game, event) {
+function buildCompactPlayersSnapshot(game, handsOverride = null) {
+    const matchPlayers = game.matchPlayers || game.players || [];
+    const hands = handsOverride || game.handsByUid || {};
+    return matchPlayers.map((player) => {
+        const hand = hands[player.uid] || [];
+        return {
+            uid: player.uid,
+            name: player.name,
+            cardCount: hand.length,
+            hand: hand.map(compactCard),
+            calledLastCard: Boolean(player.calledLastCard),
+        };
+    });
+}
+
+function buildCompactTableState(game) {
+    const top = game.discardPile?.[game.discardPile.length - 1] || null;
+    const nextTurnUid = game.state === 'ended' ? null : (game.players?.[game.turnIndex]?.uid || null);
+    return {
+        topCard: compactCard(top),
+        currentSuit: game.activeSuit ? String(game.activeSuit).toLowerCase() : null,
+        pendingPenaltyCount: Number(game.pendingPenalty) || 0,
+        pendingPenaltyType: game.penaltyType || null,
+        marketCount: game.market?.length ?? 0,
+        nextTurnUid,
+    };
+}
+
+function simulateCounterfactualOption(game, context, actorUid, option) {
+    const players = game.players || [];
+    const simHands = {};
+    for (const p of players) {
+        simHands[p.uid] = [...(context.handsByUidBefore?.[p.uid] || [])];
+    }
+    const actorHand = simHands[actorUid] || [];
+    const actorIdx = players.findIndex((p) => p.uid === actorUid);
+    const totalPlayers = Math.max(1, players.length);
+    let simTop = context.topCardBefore || null;
+    let simActiveSuit = context.activeShapeBefore || null;
+    let simPending = Number(context.pendingPenaltyBefore) || 0;
+    let simPenaltyType = context.penaltyTypeBefore || null;
+    let simNextIdx = (actorIdx + 1) % totalPlayers;
+
+    if (option.actionType === 'draw_card') {
+        const drawCount = simPending > 0 ? simPending : 1;
+        for (let k = 0; k < drawCount; k += 1) {
+            actorHand.push({ id: `sim-draw-${k}`, suit: 'circles', value: 7 });
+        }
+        simPending = 0;
+        simPenaltyType = null;
+    } else if (option.actionType === 'pass_turn') {
+        // Turn advances, hand unchanged
+    } else if (option.card) {
+        // Penalty if playing from 2 -> 1 without calling Last Card
+        if (actorHand.length === 2 && !context.calledLastCardBefore) {
+            actorHand.push({ id: 'sim-lastcard-pen', suit: 'circles', value: 7 });
+        }
+        const removeIdx = actorHand.findIndex((c) => c.id === option.card.id);
+        if (removeIdx >= 0) actorHand.splice(removeIdx, 1);
+        simTop = option.card;
+        const val = cardNumber(option.card);
+        const wild = isWildCard(option.card);
+        if (actorHand.length === 0) {
+            simNextIdx = actorIdx;
+        } else if (val === 2) {
+            simPending += 2;
+            simPenaltyType = 'two';
+        } else if (val === 5) {
+            simPending += 3;
+            simPenaltyType = 'three';
+        } else if (val === 1) {
+            simNextIdx = actorIdx;
+        } else if (val === 8) {
+            simNextIdx = (actorIdx + 2) % totalPlayers;
+        } else if (val === 14) {
+            for (const p of players) {
+                if (p.uid !== actorUid) simHands[p.uid].push({ id: `sim-gm-${p.uid}`, suit: 'circles', value: 7 });
+            }
+        } else if (wild) {
+            simActiveSuit = option.suit || 'circles';
+        } else {
+            simActiveSuit = null;
+        }
+    }
+
+    const simNextUid = actorHand.length === 0 ? actorUid : (players[simNextIdx]?.uid || actorUid);
+    const probs = calculateTurnWinProbability(players, simHands, simTop, simActiveSuit, {
+        currentTurnUid: simNextUid,
+        pendingPenalty: simPending,
+        penaltyType: simPenaltyType,
+    });
+    return probs[actorUid] ?? 0;
+}
+
+function evaluateReplayAction(game, event, winProbBefore, winProbAfter) {
     const uid = event.actorUid;
     const context = event.analysisContext || {};
-    if (!uid) return {};
-    const hand = Array.isArray(context.actorHandBefore) ? context.actorHandBefore : [];
-    const history = Array.isArray(context.discardPileBefore) ? context.discardPileBefore : [];
-    const handCounts = context.handsCountBefore || {};
-    const activeShape = String(context.activeShapeBefore || cardShape(history[history.length - 1]) || '').toLowerCase();
-    const shapeTotals = Object.fromEntries(
-        Object.entries({ circles: 11, triangles: 11, crosses: 10, squares: 10, stars: 7 })
-            .map(([shape, count]) => [shape, count * Math.max(1, Number(game.settings?.decks) || 1)]),
-    );
-    const normalizeShape = (card) => String(cardShape(card) || '').toLowerCase();
-    const discarded = Object.fromEntries(Object.keys(shapeTotals).map((shape) => [shape, 0]));
-    for (const card of history) {
-        const shape = normalizeShape(card);
-        if (Object.hasOwn(discarded, shape)) discarded[shape] += 1;
+    if (!uid || ['initial_deal', 'disconnect_forfeit', 'timeout', 'admin_action', 'call_last_card'].includes(event.actionType)) {
+        return null;
     }
-    const opponents = Object.entries(handCounts).filter(([opponentUid]) => opponentUid !== uid);
-    const shapeCall = event.actionType === 'call_whot' && event.requestedShape;
-    let grade;
-    let insight;
 
-    if (event.actionType === 'draw' && activeShape
-        && !hand.some((card) => normalizeShape(card) === activeShape)) {
+    const handBefore = Array.isArray(context.actorHandBefore) ? context.actorHandBefore : [];
+    const topBefore = context.topCardBefore || null;
+    const activeShapeBefore = context.activeShapeBefore ? String(context.activeShapeBefore).toLowerCase() : null;
+    const pendingBefore = Number(context.pendingPenaltyBefore) || 0;
+    const penaltyTypeBefore = context.penaltyTypeBefore || null;
+    const hasDrawnBefore = Boolean(context.hasDrawnBefore);
+    const opponents = Object.entries(context.handsCountBefore || {}).filter(([oppUid]) => oppUid !== uid);
+    const minOppCards = opponents.length ? Math.min(...opponents.map(([, c]) => Number(c))) : 99;
+    const shapes = ['circles', 'triangles', 'crosses', 'squares', 'stars'];
+
+    // Track known shape gaps when a player draws without holding the active shape
+    const activeReqShape = activeShapeBefore || (topBefore ? cardShape(topBefore) : '');
+    if (event.actionType === 'draw_card' && pendingBefore === 0 && activeReqShape
+        && !handBefore.some((c) => cardShape(c) === activeReqShape)) {
         const gaps = game.analysisKnownGaps || (game.analysisKnownGaps = {});
         const playerGaps = gaps[uid] || (gaps[uid] = []);
-        if (!playerGaps.includes(activeShape)) playerGaps.push(activeShape);
+        if (!playerGaps.includes(activeReqShape)) playerGaps.push(activeReqShape);
     }
 
-    const requestedShape = String(event.requestedShape || '').toLowerCase();
-    const exploitedGap = requestedShape && opponents.some(([opponentUid]) =>
-        game.analysisKnownGaps?.[opponentUid]?.includes(requestedShape),
+    // Enumerate all legal card plays before acting
+    const legalCards = handBefore.filter((card) =>
+        isLegalWhotCard(card, topBefore, activeShapeBefore, pendingBefore, penaltyTypeBefore)
     );
-    if (shapeCall) {
-        const chosen = requestedShape;
-        const total = shapeTotals[chosen];
-        if (exploitedGap) {
-            grade = 'great';
-            insight = `Called ${chosen} to exploit a previously observed opponent gap.`;
-        } else if (total) {
-            const ratio = (discarded[chosen] || 0) / total;
-            const bestShape = Object.keys(shapeTotals).reduce((best, shape) => {
-                const remaining = (shapeTotals[shape] - discarded[shape]) / shapeTotals[shape];
-                return remaining > best.remaining ? { shape, remaining } : best;
-            }, { shape: '', remaining: -1 });
-            if (ratio >= 0.75 && bestShape.shape !== chosen && bestShape.remaining > 1 - ratio) {
-                grade = 'inaccuracy';
-                insight = `Called ${chosen} after ${Math.round(ratio * 100)}% of its cards were discarded.`;
-            } else {
-                grade = 'best';
-                insight = `Called ${chosen} with ${Math.round((1 - ratio) * 100)}% of its deck cards still unseen.`;
+
+    // Protect forced moves (0 legal plays -> forced draw/absorb/pass)
+    if (legalCards.length === 0 && (event.actionType === 'draw_card' || event.actionType === 'pass_turn')) {
+        return {
+            grade: 'forced',
+            scoreDelta: 0,
+            bestMove: null,
+            bestAlternativeCard: null,
+            bestAlternativeSuit: null,
+            reason: pendingBefore > 0
+                ? `Forced to absorb +${pendingBefore} penalty cards with no counter.`
+                : 'No legal card available; forced to draw from the market.',
+        };
+    }
+
+    // Build candidate options for counterfactual 1-ply simulation
+    const options = [];
+    for (const card of legalCards) {
+        if (isWildCard(card)) {
+            for (const suit of shapes) {
+                options.push({ actionType: 'call_whot', card, suit });
             }
-        }
-    } else if (event.actionType === 'play' || event.actionType === 'whot') {
-        const card = event.card;
-        const number = cardNumber(card);
-        const shape = normalizeShape(card);
-        const threats = opponents.filter(([, count]) => Number(count) <= 2);
-        const isWild = isWildCard(card);
-        const top = history[history.length - 1];
-        const playableNonWild = hand.some((candidate) => {
-            if (isWildCard(candidate)) return false;
-            const candidateShape = normalizeShape(candidate);
-            return activeShape
-                ? candidateShape === activeShape || cardNumber(candidate) === cardNumber(top)
-                : candidateShape === normalizeShape(top) || cardNumber(candidate) === cardNumber(top);
-        });
-        const pickCard = number === 2 || number === 5;
-        if (pickCard && threats.length) {
-            grade = 'great';
-            insight = `Applied a pick penalty with an opponent at ${Math.min(...threats.map(([, count]) => Number(count)))} cards.`;
-        } else if (isWild && playableNonWild) {
-            grade = 'blunder';
-            insight = 'Used a Whot wildcard while a non-wild playable card was available.';
-        } else if (shape && opponents.some(([opponentUid]) =>
-            game.analysisKnownGaps?.[opponentUid]?.includes(shape),
-        )) {
-            grade = 'great';
-            insight = `Played ${shape} against a previously observed opponent gap.`;
         } else {
-            const playable = hand.filter((candidate) => {
-                if (isWildCard(candidate)) return true;
-                const candidateShape = normalizeShape(candidate);
-                return activeShape
-                    ? candidateShape === activeShape || cardNumber(candidate) === cardNumber(top)
-                    : candidateShape === normalizeShape(top) || cardNumber(candidate) === cardNumber(top);
-            });
-            const bestShape = playable.reduce((best, candidate) => {
-                const candidateShape = normalizeShape(candidate);
-                const candidateTotal = shapeTotals[candidateShape] || 1;
-                const remaining = (candidateTotal - (discarded[candidateShape] || 0)) / candidateTotal;
-                return remaining > best.remaining ? { shape: candidateShape, remaining } : best;
-            }, { shape: '', remaining: -1 });
-            const remainingRatio = shapeTotals[shape]
-                ? (shapeTotals[shape] - (discarded[shape] || 0)) / shapeTotals[shape]
-                : 0;
-            if (bestShape.shape && bestShape.shape !== shape && remainingRatio < 0.25) {
-                grade = 'inaccuracy';
-                insight = `Played ${shape} with few cards remaining despite another legal option.`;
-            } else {
-                grade = 'best';
-                insight = 'Selected a strong legal play from the information available.';
-            }
+            options.push({ actionType: 'play_card', card, suit: null });
         }
     }
+    if (pendingBefore > 0 || !hasDrawnBefore) {
+        options.push({ actionType: 'draw_card', card: null, suit: null });
+    } else {
+        options.push({ actionType: 'pass_turn', card: null, suit: null });
+    }
 
-    const serial = context.turnSerialBefore;
-    if (event.actionType === 'play' && [2, 5].includes(cardNumber(event.card))) {
-        game.analysisHeldPickTurns = game.analysisHeldPickTurns || {};
-        game.analysisHeldPickTurns[uid] = 0;
-    } else if (serial !== undefined && ['play', 'draw', 'pass', 'penalty_draw'].includes(event.actionType)) {
-        game.analysisLastTurnSerial = game.analysisLastTurnSerial || {};
-        if (game.analysisLastTurnSerial[uid] !== serial) {
-            game.analysisLastTurnSerial[uid] = serial;
-            const holdingPick = hand.some((card) => [2, 5].includes(cardNumber(card)));
-            game.analysisHeldPickTurns = game.analysisHeldPickTurns || {};
-            game.analysisHeldPickTurns[uid] = holdingPick ? (game.analysisHeldPickTurns[uid] || 0) + 1 : 0;
-            if (game.analysisHeldPickTurns[uid] >= 4 && opponents.some(([, count]) => Number(count) <= 2)) {
-                grade = 'blunder';
-                insight = `Held a pick penalty for ${game.analysisHeldPickTurns[uid]} turns while an opponent had two or fewer cards.`;
-            }
+    const chosenSuit = event.declaredSuit ? String(event.declaredSuit).toLowerCase() : null;
+    const chosenCard = event.cardPlayed || event.card || null;
+    const chosenKey = chosenCard
+        ? `${chosenCard.id}:${chosenSuit || ''}`
+        : event.actionType;
+
+    // Score every legal option with fast 1-ply counterfactual simulation + tactical Whot heuristics
+    const nonWildPlayableInActiveSuit = legalCards.some((c) => !isWildCard(c));
+    const scoredOptions = options.map((opt) => {
+        let value = simulateCounterfactualOption(game, context, uid, opt);
+        const val = opt.card ? cardNumber(opt.card) : 0;
+        const wild = opt.card ? isWildCard(opt.card) : false;
+
+        // Tactical Whot heuristics
+        if (wild && nonWildPlayableInActiveSuit && handBefore.length > 2) {
+            value -= 3.5; // Preserve Whot 20 wildcard when normal legal plays exist
         }
+        if (wild && opt.suit) {
+            const suitCount = handBefore.filter((c) => !isWildCard(c) && cardShape(c) === opt.suit).length;
+            value += suitCount * 1.4;
+            const exploitsGap = opponents.some(([oppUid]) => game.analysisKnownGaps?.[oppUid]?.includes(opt.suit));
+            if (exploitsGap) value += 2.8;
+        }
+        if (minOppCards <= 2 && [2, 5, 8, 14].includes(val)) {
+            value += 3.0; // Punish/block low-card threat
+        }
+        if (pendingBefore > 0 && [2, 5].includes(val)) {
+            value += 4.0; // Defend & stack incoming penalty
+        }
+
+        const key = opt.card ? `${opt.card.id}:${opt.suit || ''}` : opt.actionType;
+        return { ...opt, key, score: value };
+    });
+
+    scoredOptions.sort((a, b) => b.score - a.score);
+    const bestOption = scoredOptions[0];
+    const chosenEntry = scoredOptions.find((opt) => opt.key === chosenKey) || {
+        actionType: event.actionType,
+        card: chosenCard,
+        suit: chosenSuit,
+        score: winProbAfter ?? winProbBefore ?? 50,
+    };
+
+    // Single legal non-wild card played -> forced / optimal (never penalize)
+    if (legalCards.length === 1 && !isWildCard(legalCards[0]) && chosenCard && chosenCard.id === legalCards[0].id) {
+        if (handBefore.length === 2 && !context.calledLastCardBefore) {
+            return {
+                grade: 'blunder',
+                scoreDelta: round1(Math.min(-10, chosenEntry.score - bestOption.score)),
+                bestMove: bestOption ? { card: compactCard(bestOption.card), suit: bestOption.suit, actionType: bestOption.actionType } : null,
+                bestAlternativeCard: null,
+                bestAlternativeSuit: null,
+                reason: 'Forgot to call Last Card before playing down from 2 cards, triggering a penalty draw.',
+            };
+        }
+        return {
+            grade: handBefore.length === 1 ? 'best' : 'forced',
+            scoreDelta: 0,
+            bestMove: null,
+            bestAlternativeCard: null,
+            bestAlternativeSuit: null,
+            reason: handBefore.length === 1
+                ? 'Played the final card to win the match.'
+                : 'Only one legal card was playable.',
+        };
     }
 
-    if (grade) {
-        game.analysisEvaluations = game.analysisEvaluations || [];
-        game.analysisEvaluations.push({ uid, grade, insight, turnNumber: game.replayTurnNumber || 0 });
+    const loss = Math.max(0, bestOption.score - chosenEntry.score);
+    const scoreDelta = round1(chosenEntry.score - bestOption.score);
+    const chosenVal = chosenCard ? cardNumber(chosenCard) : 0;
+    const chosenWild = chosenCard ? isWildCard(chosenCard) : false;
+    const isSameAsBest = bestOption.key === chosenKey;
+
+    let grade = 'best';
+    let reason = 'Optimal play maximizing win probability.';
+
+    if (handBefore.length === 2 && !context.calledLastCardBefore && (event.actionType === 'play_card' || event.actionType === 'call_whot')) {
+        grade = 'blunder';
+        reason = 'Forgot to call Last Card before playing from 2 cards, causing a forced penalty draw.';
+    } else if (event.actionType === 'draw_card' && legalCards.length > 0 && loss >= 4.5) {
+        grade = 'blunder';
+        reason = `Drew from the market despite holding a strong legal play (${cardShape(bestOption.card)} ${cardNumber(bestOption.card)}).`;
+    } else if (minOppCards === 1 && bestOption.card && [2, 5, 8, 14].includes(cardNumber(bestOption.card)) && ![2, 5, 8, 14].includes(chosenVal) && loss >= 3.5) {
+        grade = 'blunder';
+        reason = `Failed to block or penalize a 1-card opponent when holding ${cardShape(bestOption.card)} ${cardNumber(bestOption.card)}.`;
+    } else if (chosenWild && nonWildPlayableInActiveSuit && handBefore.length > 2 && loss >= 2.0) {
+        grade = loss >= 7.5 ? 'blunder' : 'inaccuracy';
+        reason = 'Spent a Whot 20 wildcard early while holding playable non-wild cards.';
+    } else if (loss <= 0.6) {
+        const defended = pendingBefore > 0 && [2, 5].includes(chosenVal);
+        const punished = minOppCards <= 2 && [2, 5, 8, 14].includes(chosenVal);
+        const chainedHoldOn = chosenVal === 1 && handBefore.length <= 3;
+        const exploitedGap = chosenSuit && opponents.some(([oppUid]) => game.analysisKnownGaps?.[oppUid]?.includes(chosenSuit));
+        if (defended) {
+            grade = 'great';
+            reason = `Defended and stacked +${pendingBefore} penalty back onto the table.`;
+        } else if (punished) {
+            grade = 'great';
+            reason = `Pressured a ${minOppCards}-card threat with an action card.`;
+        } else if (chainedHoldOn) {
+            grade = 'great';
+            reason = 'Chained Hold On (1) to maintain tempo toward checkout.';
+        } else if (exploitedGap) {
+            grade = 'great';
+            reason = `Called ${chosenSuit} to exploit an observed opponent suit gap.`;
+        } else {
+            grade = 'best';
+            reason = chosenSuit
+                ? `Played Whot 20 and called ${chosenSuit} to maximize hand drainage.`
+                : 'Selected the strongest available play.';
+        }
+    } else if (loss <= 3.0) {
+        grade = 'good';
+        reason = 'Solid playable move; another option offered slightly higher equity.';
+    } else if (loss <= 7.5) {
+        grade = 'inaccuracy';
+        reason = chosenSuit && bestOption.suit && bestOption.suit !== chosenSuit
+            ? `Called ${chosenSuit}, though calling ${bestOption.suit} matched more cards in hand.`
+            : 'Suboptimal play that surrendered win equity compared to the best line.';
+    } else {
+        grade = 'blunder';
+        reason = 'Costly play that gave away significant win probability.';
     }
-    return { grade, insight };
+
+    const altDiffers = !isSameAsBest && bestOption && grade !== 'best' && grade !== 'great' && grade !== 'forced';
+    return {
+        grade,
+        scoreDelta,
+        bestMove: bestOption ? {
+            card: compactCard(bestOption.card),
+            suit: bestOption.suit || null,
+            actionType: bestOption.actionType,
+        } : null,
+        bestAlternativeCard: altDiffers && bestOption.card ? compactCard(bestOption.card) : null,
+        bestAlternativeSuit: altDiffers ? (bestOption.suit || null) : null,
+        reason,
+    };
 }
 
 function replaySnapshot(game, event) {
-    const top = game.discardPile?.[game.discardPile.length - 1] || null;
     const analysis = event.analysisContext || {};
-    const evaluation = evaluateReplayAction(game, event);
-    const toReplayCard = (card) => ({ id: card.id, shape: cardShape(card), number: cardNumber(card) });
-    const matchPlayers = game.matchPlayers || game.players;
+    const tableState = buildCompactTableState(game);
+    const playersSnapshot = buildCompactPlayersSnapshot(game);
+    const winProbabilities = calculateTurnWinProbability(
+        game.players || [],
+        game.handsByUid || {},
+        game.discardPile?.[game.discardPile.length - 1] || null,
+        game.activeSuit || null,
+        {
+            currentTurnUid: tableState.nextTurnUid,
+            pendingPenalty: tableState.pendingPenaltyCount,
+            penaltyType: tableState.pendingPenaltyType,
+        }
+    );
+
+    const actorUid = event.actorUid || null;
+    const winProbBefore = actorUid && analysis.winProbabilitiesBefore
+        ? (analysis.winProbabilitiesBefore[actorUid] ?? null)
+        : null;
+    const winProbAfter = actorUid
+        ? (winProbabilities[actorUid] ?? null)
+        : null;
+    const winProbDelta = (typeof winProbBefore === 'number' && typeof winProbAfter === 'number')
+        ? round1(winProbAfter - winProbBefore)
+        : null;
+
+    const evaluation = evaluateReplayAction(game, event, winProbBefore, winProbAfter);
+
     return {
-        turnNumber: game.replayTurnNumber || 0,
-        actorUid: event.actorUid || null,
+        turnIndex: game.replayTurnNumber || 0,
+        ts: Date.now(),
+        actorUid,
         actorName: event.actorName || null,
         actionType: event.actionType,
-        card: event.card ? {
-            id: event.card.id,
-            shape: cardShape(event.card),
-            number: cardNumber(event.card),
-        } : null,
-        requestedShape: event.requestedShape || null,
-        penaltyAmount: event.penaltyAmount ?? null,
-        turnIndexBefore: event.turnIndexBefore ?? game.turnIndex,
-        turnIndexAfter: game.turnIndex,
-        turnSerialBefore: analysis.turnSerialBefore ?? game.turnSerial ?? 0,
-        turnSerialAfter: game.turnSerial ?? 0,
-        marketCountAfter: game.market?.length ?? 0,
-        marketCountBefore: analysis.marketCountBefore ?? game.market?.length ?? 0,
-        discardTopAfter: top ? {
-            id: top.id,
-            shape: cardShape(top),
-            number: cardNumber(top),
-        } : null,
-        discardPileAfter: (game.discardPile || []).map(toReplayCard),
-        discardPileBefore: (analysis.discardPileBefore || []).map(toReplayCard),
-        handsCountBefore: analysis.handsCountBefore || {},
-        activeShapeBefore: analysis.activeShapeBefore || null,
-        activeShapeAfter: game.activeSuit || null,
-        handsCountAfter: Object.fromEntries(matchPlayers.map((player) => [
-            player.uid,
-            (game.handsByUid?.[player.uid] || []).length,
-        ])),
-        ...evaluation,
-        timestamp: new Date().toISOString(),
+        cardPlayed: compactCard(event.cardPlayed || event.card),
+        declaredSuit: event.declaredSuit || event.requestedShape || null,
+        cardsDrawnCount: Number(event.cardsDrawnCount) || 0,
+        drawnCards: Array.isArray(event.drawnCards) ? event.drawnCards.map(compactCard) : [],
+        tableState,
+        playersSnapshot,
+        winProbabilities,
+        winProbBefore,
+        winProbAfter,
+        winProbDelta,
+        evaluation,
     };
 }
 
 function captureReplayContext(game, actorUid) {
+    const actor = (game.players || []).find((p) => p.uid === actorUid);
+    const handsByUidBefore = {};
+    const handsCountBefore = {};
+    for (const p of (game.matchPlayers || game.players || [])) {
+        const hand = game.handsByUid?.[p.uid] || [];
+        handsByUidBefore[p.uid] = hand.map((c) => ({ ...c }));
+        handsCountBefore[p.uid] = hand.length;
+    }
+    const topCardBefore = game.discardPile?.[game.discardPile.length - 1]
+        ? { ...game.discardPile[game.discardPile.length - 1] }
+        : null;
+    const activeShapeBefore = game.activeSuit || null;
+    const pendingPenaltyBefore = Number(game.pendingPenalty) || 0;
+    const penaltyTypeBefore = game.penaltyType || null;
+    const winProbabilitiesBefore = calculateTurnWinProbability(
+        game.players || [],
+        handsByUidBefore,
+        topCardBefore,
+        activeShapeBefore,
+        {
+            currentTurnUid: actorUid,
+            pendingPenalty: pendingPenaltyBefore,
+            penaltyType: penaltyTypeBefore,
+        }
+    );
+
     return {
         turnSerialBefore: game.turnSerial || 0,
         marketCountBefore: game.market?.length || 0,
-        activeShapeBefore: game.activeSuit || null,
-        actorHandBefore: [...(game.handsByUid?.[actorUid] || [])],
-        discardPileBefore: [...(game.discardPile || [])],
-        handsCountBefore: Object.fromEntries((game.matchPlayers || game.players).map((player) => [
-            player.uid,
-            (game.handsByUid?.[player.uid] || []).length,
-        ])),
+        activeShapeBefore,
+        topCardBefore,
+        pendingPenaltyBefore,
+        penaltyTypeBefore,
+        hasDrawnBefore: Boolean(game.hasDrawnThisTurn),
+        calledLastCardBefore: Boolean(actor?.calledLastCard),
+        actorHandBefore: [...(handsByUidBefore[actorUid] || [])],
+        handsByUidBefore,
+        handsCountBefore,
+        winProbabilitiesBefore,
     };
 }
 
 function recordReplayTurn(game, event) {
-    if (!game.matchId) return Promise.resolve();
-    game.replayTurnNumber = (game.replayTurnNumber || 0) + 1;
+    if (!game || !game.matchId) return Promise.resolve();
+    game.replayTurns = game.replayTurns || [];
+    const isTerminal = ['disconnect_forfeit', 'timeout', 'admin_action'].includes(event.actionType);
+    if (game.replayTurns.length >= MAX_REPLAY_TURNS) {
+        if (!isTerminal) return Promise.resolve();
+        // Keep the terminal turn within the 250-turn memory cap by replacing the last non-terminal slot.
+        game.replayTurns.pop();
+    }
+    game.replayTurnNumber = game.replayTurns.length;
     const turn = replaySnapshot(game, event);
     /** RAM-only journal: no persistence is performed while a game is live. */
-    game.replayTurns = game.replayTurns || [];
     game.replayTurns.push(turn);
     return Promise.resolve();
 }
 
 async function createReplayMatch(game) {
-    if (!USE_SQLITE_MATCHES && !db) return;
-    game.matchId = USE_SQLITE_MATCHES ? `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` : db.collection('matches').doc().id;
+    if (!game) return;
+    if (!game.matchId) {
+        game.matchId = (!USE_SQLITE_MATCHES && db)
+            ? db.collection('matches').doc().id
+            : `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
     game.startedAt = new Date();
-    game.replayTurnNumber = -1;
+    game.replayTurnNumber = 0;
+    game.replayTurns = [];
     const players = game.players.map((player, seatIndex) => ({
         uid: player.uid,
         name: player.name,
         ...(player.photoURL ? { photoURL: player.photoURL } : {}),
         ...(player.isBot ? { isBot: true } : {}),
+        rating: typeof player.rating === 'number' ? player.rating : 1200,
         seatIndex,
     }));
     game.matchPlayers = players;
     await recordReplayTurn(game, {
-        actionType: 'game_start',
+        actionType: 'initial_deal',
         actorUid: null,
         actorName: null,
         turnIndexBefore: game.turnIndex,
@@ -1153,70 +1658,239 @@ async function createReplayMatch(game) {
 }
 
 async function finalizeReplayMatch(game, { winnerUid = null, resultType = 'normal' } = {}) {
-    if ((!USE_SQLITE_MATCHES && !db) || !game.matchId) return;
-    if (game.replayFinalized) return game.replayFinalization || Promise.resolve();
+    if (!game) return null;
+    if (game.replayFinalized) return game.replayFinalization || null;
     game.replayFinalized = true;
     game.replayFinalization = (async () => {
-        await recordReplayTurn(game, {
-            actionType: 'game_end',
-            actorUid: winnerUid,
-            actorName: (game.matchPlayers || game.players).find((player) => player.uid === winnerUid)?.name || null,
-            turnIndexBefore: game.turnIndex,
-        });
+        if (!game.matchId) {
+            game.matchId = (!USE_SQLITE_MATCHES && db)
+                ? db.collection('matches').doc().id
+                : `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        }
+        if (resultType === 'disconnect_forfeit' || resultType === 'timeout' || resultType === 'player_ban' || resultType.startsWith('admin_')) {
+            const lastTurn = game.replayTurns?.[game.replayTurns.length - 1];
+            const mappedAction = resultType === 'disconnect_forfeit' ? 'disconnect_forfeit'
+                : resultType === 'timeout' ? 'timeout'
+                : 'admin_action';
+            if (!lastTurn || lastTurn.actionType !== mappedAction) {
+                await recordReplayTurn(game, {
+                    actionType: mappedAction,
+                    actorUid: winnerUid,
+                    actorName: (game.matchPlayers || game.players).find((p) => p.uid === winnerUid)?.name || null,
+                    turnIndexBefore: game.turnIndex,
+                });
+            }
+        }
+
         const endedAt = new Date();
-        const analysisEvaluations = game.analysisEvaluations || [];
-        const analysisReports = (game.matchPlayers || game.players).map((player) => {
-            const evaluated = analysisEvaluations.filter((entry) => entry.uid === player.uid);
-            const breakdown = { great: 0, best: 0, inaccuracy: 0, blunder: 0 };
-            for (const entry of evaluated) breakdown[entry.grade] += 1;
-            const optimal = breakdown.great + breakdown.best;
-            return {
-                uid: player.uid,
-                name: player.name,
-                accuracy: evaluated.length ? Math.round((optimal / evaluated.length) * 100) : 0,
-                evaluatedMoves: evaluated.length,
-                breakdown,
-                insights: evaluated
-                    .filter((entry) => entry.insight && ['great', 'inaccuracy', 'blunder'].includes(entry.grade))
-                    .slice(0, 5)
-                    .map((entry) => `Move ${entry.turnNumber}: ${entry.insight}`),
-            };
-        });
+        const matchPlayers = game.matchPlayers || game.players || [];
+        const turns = game.replayTurns || [];
+        const matchAnalysis = evaluateMatchPlaystyle(turns, matchPlayers, winnerUid);
+        const analysisReports = Object.values(matchAnalysis.players);
+        const handCounts = Object.fromEntries(matchPlayers.map((p) => [p.uid, (game.handsByUid?.[p.uid] || []).length]));
+        const handPoints = Object.fromEntries(matchPlayers.map((p) => [p.uid, calculateHandPoints(game.handsByUid?.[p.uid] || [])]));
+
+        const happyHourMultiplier = happyHourIsActive() ? happyHour.multiplier : 1;
+        const isBotMatch = matchPlayers.some((p) => p.isBot);
+        const humanPlayers = [...new Map(
+            matchPlayers.filter((p) => !p.isBot && isNonEmptyString(p.uid, 200)).map((p) => [p.uid, p])
+        ).values()];
+
+        const eloDeltas = {};
+        const newRatings = {};
+        const shouldPersistRanked = game.ranked !== false && (Boolean(winnerUid) || resultType === 'normal');
+
         const completedMatch = {
-            id: game.matchId, roomId: game.roomId, mode: 'online', players: game.matchPlayers || game.players,
-            participantUids: (game.matchPlayers || game.players).map((player) => player.uid), winnerUid,
-            settings: { startingCards: game.settings.startingHandSize, decks: game.settings.decks },
-            startedAt: game.startedAt?.toISOString?.() || new Date().toISOString(), endedAt: endedAt.toISOString(),
+            id: game.matchId,
+            roomId: game.roomId,
+            mode: 'online',
+            players: matchPlayers,
+            participantUids: matchPlayers.map((p) => p.uid),
+            winnerUid,
+            settings: { startingCards: game.settings?.startingHandSize || 6, decks: game.settings?.decks || 1 },
+            startedAt: game.startedAt?.toISOString?.() || endedAt.toISOString(),
+            endedAt: endedAt.toISOString(),
             durationSec: game.startedAt ? Math.max(0, Math.floor((endedAt - game.startedAt) / 1000)) : 0,
-            totalMoves: Math.max(0, game.replayTurnNumber - 1), resultType, status: 'ended',
+            totalMoves: Math.max(0, turns.length - 1),
+            resultType,
+            status: 'ended',
+            ranked: Boolean(game.ranked !== false),
+            rankingPointsMultiplier: happyHourMultiplier,
+            handPoints,
+            matchAnalysis,
+            analysisReports,
             finalSummary: {
-                handCounts: Object.fromEntries((game.matchPlayers || game.players).map((player) => [
-                    player.uid,
-                    (game.handsByUid?.[player.uid] || []).length,
-                ])),
-                handPoints: Object.fromEntries((game.matchPlayers || game.players).map((player) => [
-                    player.uid,
-                    calculateHandPoints(game.handsByUid?.[player.uid] || []),
-                ])),
+                handCounts,
+                handPoints,
+                matchAnalysis,
                 analysisReports,
             },
-            analysisReports,
         };
-        if (USE_SQLITE_MATCHES) {
-            sqlitePersistReplay(completedMatch, game.replayTurns || []);
-        } else if (db) {
-            const batch = db.batch();
-            const matchRef = db.collection("matches").doc(game.matchId);
-            batch.set(matchRef, { ...completedMatch, turns: game.replayTurns || [], createdAt: FieldValue.serverTimestamp(), endedAt: FieldValue.serverTimestamp() }, { merge: true });
-            const turnsRef = matchRef.collection("turns");
-            for (const turn of (game.replayTurns || [])) {
-                const turnId = String(turn.turnNumber || 0).padStart(6, "0");
-                batch.set(turnsRef.doc(turnId), turn);
+
+        // Compute pairwise Elo deltas using player ratings & match counts (updated inside Firestore tx if enabled)
+        const computeRatingsForPlayers = (playerSnapshotsMap) => {
+            const rankedInputs = matchPlayers.map((p) => {
+                const snap = playerSnapshotsMap.get(p.uid) || {};
+                const rating = typeof snap.rating === 'number' ? snap.rating : (typeof p.rating === 'number' ? p.rating : 1200);
+                const matchesPlayed = typeof snap.matchesPlayed === 'number' ? snap.matchesPlayed : 0;
+                const pts = handPoints[p.uid] ?? 0;
+                return {
+                    uid: p.uid,
+                    rating,
+                    matchesPlayed,
+                    placement: p.uid === winnerUid ? 1 : (2 + Math.min(4, Math.floor(pts / 10))),
+                };
+            });
+            const rawDeltas = winnerUid ? calculatePairwiseEloDeltas(rankedInputs, winnerUid, isBotMatch) : {};
+            for (const p of matchPlayers) {
+                const base = rankedInputs.find((r) => r.uid === p.uid)?.rating ?? 1200;
+                let delta = rawDeltas[p.uid] || 0;
+                if (p.uid === winnerUid && happyHourMultiplier > 1 && delta > 0) {
+                    delta = Math.round(delta * Math.min(1.5, 1 + (happyHourMultiplier - 1) * 0.25));
+                }
+                eloDeltas[p.uid] = delta;
+                newRatings[p.uid] = Math.max(800, Math.min(2400, base + delta));
             }
-            await batch.commit();
+        };
+
+        if (USE_SQLITE_MATCHES) {
+            computeRatingsForPlayers(new Map());
+            completedMatch.eloDeltas = eloDeltas;
+            completedMatch.newRatings = newRatings;
+            sqlitePersistReplay(completedMatch, turns);
+        } else if (db && FieldValue) {
+            try {
+                const matchRef = db.collection('matches').doc(game.matchId);
+                const replayDocRef = matchRef.collection('replay').doc('data');
+                const userRefs = shouldPersistRanked ? humanPlayers.map((p) => db.collection('users').doc(p.uid)) : [];
+
+                await db.runTransaction(async (transaction) => {
+                    const userSnapshots = userRefs.length
+                        ? await Promise.all(userRefs.map((ref) => transaction.get(ref)))
+                        : [];
+                    const snapMap = new Map();
+                    humanPlayers.forEach((p, idx) => {
+                        snapMap.set(p.uid, userSnapshots[idx]?.exists ? userSnapshots[idx].data() : {});
+                    });
+                    computeRatingsForPlayers(snapMap);
+                    completedMatch.eloDeltas = eloDeltas;
+                    completedMatch.newRatings = newRatings;
+
+                    // Write 1: lightweight match metadata + matchAnalysis (no giant turns array)
+                    transaction.set(matchRef, {
+                        ...completedMatch,
+                        createdAt: game.startedAt || FieldValue.serverTimestamp(),
+                        playedAt: FieldValue.serverTimestamp(),
+                        endedAt: endedAt.toISOString(),
+                    }, { merge: true });
+
+                    // Write 2: single compact replay document containing full turns array
+                    transaction.set(replayDocRef, {
+                        matchId: game.matchId,
+                        participantUids: completedMatch.participantUids,
+                        totalTurns: turns.length,
+                        turns,
+                        savedAt: endedAt.toISOString(),
+                    });
+
+                    // Atomic player stat, Elo & playstyle updates
+                    const nowIso = endedAt.toISOString();
+                    userRefs.forEach((userRef, idx) => {
+                        const player = humanPlayers[idx];
+                        const userData = snapMap.get(player.uid) || {};
+                        const isWinner = player.uid === winnerUid;
+                        const winStreak = typeof userData.winStreak === 'number' ? userData.winStreak : 0;
+                        const bestWinStreak = typeof userData.bestWinStreak === 'number' ? userData.bestWinStreak : 0;
+                        const progression = progressionForMatch(userData, isWinner);
+                        const nextElo = newRatings[player.uid] ?? 1200;
+                        const prevPeak = typeof userData.peakRating === 'number' ? userData.peakRating : nextElo;
+                        const style = matchAnalysis.players[player.uid]?.primaryStyle || userData.primaryStyle || 'Balanced';
+
+                        transaction.set(userRef, {
+                            uid: player.uid,
+                            displayName: player.name,
+                            ...(player.email ? { email: player.email } : {}),
+                            ...(player.photoURL ? { photoURL: player.photoURL } : {}),
+                            wins: FieldValue.increment(isWinner ? 1 : 0),
+                            losses: FieldValue.increment(winnerUid && !isWinner ? 1 : 0),
+                            matchesPlayed: FieldValue.increment(1),
+                            winStreak: isWinner ? FieldValue.increment(1) : 0,
+                            bestWinStreak: isWinner ? Math.max(bestWinStreak, winStreak + 1) : bestWinStreak,
+                            rankingPoints: FieldValue.increment(isWinner ? happyHourMultiplier : 0),
+                            happyHourWins: FieldValue.increment(isWinner && happyHourMultiplier > 1 ? 1 : 0),
+                            rating: nextElo,
+                            peakRating: Math.max(prevPeak, nextElo),
+                            primaryStyle: style,
+                            xp: FieldValue.increment(progression.xpEarned),
+                            achievementsUnlocked: progression.achievementsUnlocked,
+                            updatedAt: nowIso,
+                            lastPlayedAt: nowIso,
+                        }, { merge: true });
+
+                        // Refresh RAM player profile cache immediately
+                        const cached = getCachedPlayerProfile(player.uid);
+                        if (cached) {
+                            cachePlayerProfile(player.uid, {
+                                ...cached,
+                                rating: nextElo,
+                                primaryStyle: style,
+                            });
+                        }
+                    });
+                });
+                log('[SAVE]', `Match (2 writes) & stats saved atomically: ${game.matchId}`);
+            } catch (saveErr) {
+                log('[WARN]', `Failed to persist match/stats to Firestore: ${saveErr.message}`);
+                if (!Object.keys(eloDeltas).length) computeRatingsForPlayers(new Map());
+                completedMatch.eloDeltas = eloDeltas;
+                completedMatch.newRatings = newRatings;
+            }
+        } else {
+            computeRatingsForPlayers(new Map());
+            completedMatch.eloDeltas = eloDeltas;
+            completedMatch.newRatings = newRatings;
         }
+
+        // Populate RAM LRU replay cache (0 Firestore reads for post-match replay view)
+        cacheReplayLru(game.matchId, { match: completedMatch, turns });
+
+        return {
+            matchId: game.matchId,
+            handPoints,
+            matchAnalysis,
+            eloDeltas,
+            newRatings,
+            resultType,
+        };
     })();
     return game.replayFinalization;
+}
+
+async function completeAndEmitGameEnded(game, { winnerUid = null, resultType = 'normal' } = {}) {
+    if (!game) return null;
+    if (game.endedEmitted) return game.replayFinalization || null;
+    game.state = 'ended';
+    game.status = 'ended';
+    game.winnerUid = winnerUid;
+    game.ending = true;
+    game.endedEmitted = true;
+
+    metrics.gamesCompleted += 1;
+    if (resultType !== 'normal') metrics.forfeits += 1;
+
+    const summary = await finalizeReplayMatch(game, { winnerUid, resultType });
+    const payload = {
+        roomId: game.roomId,
+        winnerUid,
+        matchId: summary?.matchId || game.matchId || null,
+        handPoints: summary?.handPoints || {},
+        matchAnalysis: summary?.matchAnalysis || null,
+        eloDeltas: summary?.eloDeltas || {},
+        newRatings: summary?.newRatings || {},
+        resultType,
+    };
+    io.to(game.roomId).emit('game_ended', payload);
+    return payload;
 }
 
 async function requireAdminToken(token) {
@@ -1324,16 +1998,8 @@ async function enforcePlayerBan(uid) {
         }
         game.players = game.players.filter((entry) => entry.uid !== uid);
         if (game.state === 'playing') {
-            game.state = 'ended';
-            game.status = 'ended';
-            game.winnerUid = game.players.length === 1 ? game.players[0].uid : null;
-            await persistAdminEndedGame(game, { winnerUid: game.winnerUid, resultType: 'player_ban' });
-            io.to(game.roomId).emit('game_ended', {
-                roomId: game.roomId,
-                winnerUid: game.winnerUid,
-                matchId: game.matchId || null,
-                resultType: 'player_ban',
-            });
+            const winnerUid = game.players.length === 1 ? game.players[0].uid : null;
+            await completeAndEmitGameEnded(game, { winnerUid, resultType: 'player_ban' });
             delete activeGames[game.roomId];
         } else if (game.players.length === 0) {
             delete activeGames[game.roomId];
@@ -1363,39 +2029,9 @@ async function persistAdminEndedGame(game, { winnerUid = null, resultType = 'for
     game.status = 'ended';
     game.winnerUid = winnerUid;
     game.ending = true;
-    await finalizeReplayMatch(game, { winnerUid, resultType });
     metrics.gamesCompleted += 1;
     if (resultType !== 'normal') metrics.forfeits += 1;
-
-    if (!db || !FieldValue || game.ranked === false || (!winnerUid && resultType !== 'normal')) return;
-    const players = [...new Map((game.matchPlayers || game.players)
-        .filter((player) => !player.isBot && player.uid).map((player) => [player.uid, player])).values()];
-    const happyHourMultiplier = happyHourIsActive() ? happyHour.multiplier : 1;
-    const userRefs = players.map((player) => db.collection('users').doc(player.uid));
-    await db.runTransaction(async (transaction) => {
-        const snapshots = await Promise.all(userRefs.map((ref) => transaction.get(ref)));
-        players.forEach((player, index) => {
-            const current = snapshots[index].exists ? snapshots[index].data() : {};
-            const won = player.uid === winnerUid;
-            const streak = typeof current.winStreak === 'number' ? current.winStreak : 0;
-            const best = typeof current.bestWinStreak === 'number' ? current.bestWinStreak : 0;
-            const progression = progressionForMatch(current, won);
-            transaction.set(userRefs[index], {
-                wins: FieldValue.increment(won ? 1 : 0),
-                losses: FieldValue.increment(winnerUid && !won ? 1 : 0),
-                matchesPlayed: FieldValue.increment(1),
-                winStreak: won ? FieldValue.increment(1) : 0,
-                bestWinStreak: won ? Math.max(best, streak + 1) : best,
-                rankingPoints: FieldValue.increment(won ? happyHourMultiplier : 0),
-                happyHourWins: FieldValue.increment(won && happyHourMultiplier > 1 ? 1 : 0),
-                rating: nextElo,
-                                xp: FieldValue.increment(progression.xpEarned),
-                achievementsUnlocked: progression.achievementsUnlocked,
-                updatedAt: new Date().toISOString(),
-                lastPlayedAt: new Date().toISOString(),
-            }, { merge: true });
-        });
-    });
+    return finalizeReplayMatch(game, { winnerUid, resultType });
 }
 
 let cachedMatchMetrics = null;
@@ -1486,9 +2122,18 @@ function isPlayerBanned(user) {
 }
 
 async function assertPlayerAllowed(uid) {
-    if (!db || !uid) return;
+    if (!uid) return;
+    const cached = getCachedPlayerProfile(uid);
+    if (cached && typeof cached.banned === 'boolean') {
+        if (isPlayerBanned(cached)) throw new Error('Account suspended for policy violations.');
+        return;
+    }
+    if (!db) return;
     const snapshot = await db.collection('users').doc(uid).get();
-    if (snapshot.exists && isPlayerBanned(snapshot.data())) throw new Error('Account suspended for policy violations.');
+    if (snapshot.exists) {
+        const data = snapshot.data() || {};
+        if (isPlayerBanned(data)) throw new Error('Account suspended for policy violations.');
+    }
 }
 
 const DEFAULT_SETTINGS = { minPlayers: 2, maxPlayers: 6, startingHandSize: 6, decks: 1 };
@@ -1564,16 +2209,15 @@ function syncHostState(room) {
     room.players.forEach((player) => { player.isHost = player.uid === room.hostUid; });
     return nextHost;
 }
-async function loadPlayerCosmetics(uid, fallbackPhotoURL = null) {
-    let data = {};
-    if (db) {
-        try {
-            const snapshot = await db.collection('users').doc(uid).get();
-            if (snapshot.exists) data = snapshot.data() || {};
-        } catch (error) {
-            log('[WARN]', `Could not load cosmetics for ${uid}: ${error.message}`);
-        }
+
+function sanitizeAvatarPhotoUrl(url, fallbackPhotoURL = null) {
+    if (typeof url === 'string' && (/^https:\/\/api\.dicebear\.com\/7\.x\/(bottts|identicon)\/svg\?seed=/.test(url) || /^https:\/\/res\.cloudinary\.com\/[A-Za-z0-9_-]+\/image\/upload\//.test(url))) {
+        return url;
     }
+    return fallbackPhotoURL;
+}
+
+function sanitizeCosmetics(data = {}, fallbackPhotoURL = null) {
     const allowed = (value, choices, fallback) => choices.includes(value) ? value : fallback;
     return {
         avatarId: allowed(data.avatarId, Array.from({ length: 12 }, (_, index) => `avatar_${String(index + 1).padStart(2, '0')}`), 'avatar_01'),
@@ -1585,8 +2229,41 @@ async function loadPlayerCosmetics(uid, fallbackPhotoURL = null) {
         tableThemeId: allowed(data.tableThemeId, ['lagos_green', 'warri_emerald', 'royal_gold', 'night_black'], 'lagos_green'),
         showcaseBadgeIds: Array.isArray(data.showcaseBadgeIds) ? data.showcaseBadgeIds.filter((id) => typeof id === 'string').slice(0, 3) : [],
         rating: Number.isFinite(data.rating) ? Math.round(data.rating) : (Number.isFinite(data.elo) ? Math.round(data.elo) : 1200),
-        photoURL: typeof data.photoURL === 'string' && (/^https:\/\/api\.dicebear\.com\/7\.x\/(bottts|identicon)\/svg\?seed=/.test(data.photoURL) || /^https:\/\/res\.cloudinary\.com\/[A-Za-z0-9_-]+\/image\/upload\//.test(data.photoURL)) ? data.photoURL : fallbackPhotoURL,
+        photoURL: data.photoURL === null ? null : sanitizeAvatarPhotoUrl(data.photoURL, fallbackPhotoURL),
     };
+}
+
+async function loadPlayerCosmetics(uid, fallbackPhotoURL = null, clientOverrides = null) {
+    const cached = getCachedPlayerProfile(uid);
+    let data = cached ? { ...cached } : {};
+    if (!cached && db) {
+        try {
+            const snapshot = await db.collection('users').doc(uid).get();
+            if (snapshot.exists) {
+                data = snapshot.data() || {};
+                cachePlayerProfile(uid, {
+                    ...sanitizeCosmetics(data, fallbackPhotoURL),
+                    displayName: data.displayName || null,
+                    banned: isPlayerBanned(data),
+                    banUntil: data.banUntil || null,
+                    primaryStyle: data.primaryStyle || 'Balanced',
+                });
+            }
+        } catch (error) {
+            log('[WARN]', `Could not load cosmetics for ${uid}: ${error.message}`);
+        }
+    }
+    const merged = clientOverrides ? { ...data, ...clientOverrides } : data;
+    const sanitized = sanitizeCosmetics(merged, fallbackPhotoURL);
+    if (clientOverrides) {
+        cachePlayerProfile(uid, {
+            ...(cached || {}),
+            ...sanitized,
+            ...(clientOverrides.displayName ? { displayName: clientOverrides.displayName } : {}),
+            ...(typeof data.banned === 'boolean' ? { banned: data.banned } : {}),
+        });
+    }
+    return sanitized;
 }
 
 function publicRoom(room) {
@@ -1602,13 +2279,26 @@ function suggestSettings(playerCount) {
     return { decks: playerCount >= 4 ? 2 : 1 };
 }
 function gameSnapshot(room) {
+    const currentTurnUid = room.players[room.turnIndex]?.uid || '';
+    const discardTop = room.discardPile[room.discardPile.length - 1];
+    const winProbabilities = calculateTurnWinProbability(
+        room.players,
+        room.handsByUid || {},
+        discardTop,
+        room.activeSuit || null,
+        {
+            currentTurnUid,
+            pendingPenalty: room.pendingPenalty || 0,
+            penaltyType: room.penaltyType || null,
+        }
+    );
     return {
         roomId: room.roomId,
         players: publicRoom(room).players,
         handCounts: Object.fromEntries(room.players.map((player) => [player.uid, (room.handsByUid[player.uid] || []).length])),
-        currentTurnUid: room.players[room.turnIndex]?.uid || '',
+        currentTurnUid,
         currentTurnIndex: room.turnIndex,
-        discardTop: room.discardPile[room.discardPile.length - 1],
+        discardTop,
         discardPile: room.discardPile,
         activeSuit: room.activeSuit,
         pendingPenalty: room.pendingPenalty || 0,
@@ -1621,6 +2311,7 @@ function gameSnapshot(room) {
             player.uid,
             calculateHandPoints(room.handsByUid[player.uid] || []),
         ])),
+        winProbabilities,
         hasDrawnThisTurn: Boolean(room.hasDrawnThisTurn),
         marketCount: room.market.length,
         status: room.status || room.state,
@@ -1652,6 +2343,7 @@ async function expireReconnectGrace(roomId, uid) {
     if (!room || !player || !player.disconnectedAt) return;
     clearReconnectGrace(roomId, uid);
     const removedIndex = room.players.findIndex((entry) => entry.uid === uid);
+    const analysisContext = captureReplayContext(room, uid);
     room.players.splice(removedIndex, 1);
     delete room.handsByUid?.[uid];
     if (!room.players.length) {
@@ -1663,11 +2355,15 @@ async function expireReconnectGrace(roomId, uid) {
     }
     room.reconnectPaused = room.players.some((entry) => entry.disconnectedAt);
     if (room.state === 'playing' && room.players.length === 1) {
-        room.state = 'ended';
-        room.status = 'ended';
-        room.winnerUid = room.players[0].uid;
-        await persistAdminEndedGame(room, { winnerUid: room.winnerUid, resultType: 'disconnect_forfeit' });
-        io.to(roomId).emit('game_ended', { roomId, winnerUid: room.winnerUid, matchId: room.matchId || null });
+        const winnerUid = room.players[0].uid;
+        await recordReplayTurn(room, {
+            actionType: 'disconnect_forfeit',
+            actorUid: uid,
+            actorName: player.name,
+            turnIndexBefore: removedIndex,
+            analysisContext,
+        });
+        await completeAndEmitGameEnded(room, { winnerUid, resultType: 'disconnect_forfeit' });
         delete activeGames[roomId];
         return;
     }
@@ -1683,13 +2379,15 @@ function recycleMarket(room) {
 }
 function drawFromMarket(room, uid, count = 1) {
     const hand = room.handsByUid[uid] || (room.handsByUid[uid] = []);
+    const drawnCards = [];
     for (let index = 0; index < count; index += 1) {
         recycleMarket(room);
         const card = room.market.pop();
         if (!card) break;
         hand.push(card);
+        drawnCards.push(card);
     }
-    return hand;
+    return drawnCards;
 }
 
 function scheduleBotTurn(room) {
@@ -1714,7 +2412,7 @@ function scheduleBotTurn(room) {
             legalCards.sort((left, right) => Number(isWildCard(left)) - Number(isWildCard(right))
                 || Number([2, 5].includes(cardNumber(right))) - Number([2, 5].includes(cardNumber(left))));
             const card = legalCards[0];
-            if (hand.length === 2 && !bot.calledLastCard) drawFromMarket(room, bot.uid, 1);
+            const lastCardDrawn = (hand.length === 2 && !bot.calledLastCard) ? drawFromMarket(room, bot.uid, 1) : [];
             hand.splice(hand.indexOf(card), 1);
             room.discardPile.push(card);
             room.playedCount += 1;
@@ -1752,12 +2450,15 @@ function scheduleBotTurn(room) {
                 if (!isWildCard(card)) room.activeSuit = null;
                 room.turnIndex = next;
             }
-            void recordReplayTurn(room, {
-                actionType: isWildCard(card) ? 'whot' : 'play',
+            const wild = isWildCard(card);
+            await recordReplayTurn(room, {
+                actionType: wild ? 'call_whot' : 'play_card',
                 actorUid: bot.uid,
                 actorName: bot.name,
-                card,
-                requestedShape,
+                cardPlayed: card,
+                declaredSuit: requestedShape,
+                cardsDrawnCount: lastCardDrawn.length,
+                drawnCards: lastCardDrawn,
                 turnIndexBefore: actorIndex,
                 analysisContext,
             });
@@ -1771,27 +2472,34 @@ function scheduleBotTurn(room) {
                 latencyMs: 0,
                 card: { label: card.label, value: card.value, suit: card.suit },
             });
-            if (room.state === 'ended') io.to(room.roomId).emit('game_ended', { roomId: room.roomId, winnerUid: bot.uid });
-            else io.to(room.roomId).emit('opponent_played_card', {
-                roomId: room.roomId,
-                playerId: bot.uid,
-                senderUid: bot.uid,
-                card,
-                requestedShape,
-                nextTurnIndex: room.turnIndex,
-            });
+            if (room.state === 'ended') {
+                await completeAndEmitGameEnded(room, { winnerUid: bot.uid, resultType: 'normal' });
+                broadcastGameState(room);
+                delete activeGames[room.roomId];
+                return;
+            } else {
+                io.to(room.roomId).emit('opponent_played_card', {
+                    roomId: room.roomId,
+                    playerId: bot.uid,
+                    senderUid: bot.uid,
+                    card,
+                    requestedShape,
+                    nextTurnIndex: room.turnIndex,
+                });
+            }
         } else {
             const drawCount = room.pendingPenalty > 0 ? room.pendingPenalty : 1;
-            drawFromMarket(room, bot.uid, drawCount);
+            const drawnCards = drawFromMarket(room, bot.uid, drawCount);
             room.pendingPenalty = 0;
             room.penaltyType = null;
             room.hasDrawnThisTurn = false;
             room.turnIndex = (room.turnIndex + 1) % room.players.length;
-            void recordReplayTurn(room, {
-                actionType: 'draw',
+            await recordReplayTurn(room, {
+                actionType: 'draw_card',
                 actorUid: bot.uid,
                 actorName: bot.name,
-                penaltyAmount: drawCount > 1 ? drawCount : null,
+                cardsDrawnCount: drawnCards.length,
+                drawnCards,
                 turnIndexBefore: actorIndex,
                 analysisContext,
             });
@@ -2009,24 +2717,88 @@ app.get('/api/admin/matches', adminAuth, async (req, res, next) => {
     }
 });
 
+/**
+ * Cache-first replay loader:
+ * 1. RAM LRU cache (0 reads)
+ * 2. Local SQLite (0 Firestore reads)
+ * 3. Firestore single-doc replay `matches/{id}/replay/data` (+ legacy fallback)
+ */
+async function readReplayById(matchId) {
+    const cleanId = String(matchId || '').trim();
+    if (!cleanId) return null;
+
+    const cached = getCachedReplayLru(cleanId);
+    if (cached) return { ...cached, source: 'ram_cache' };
+
+    if (USE_SQLITE_MATCHES && sqliteDb) {
+        const localReplay = sqliteReadReplay(cleanId);
+        if (localReplay) {
+            cacheReplayLru(cleanId, localReplay);
+            return { ...localReplay, source: 'sqlite' };
+        }
+    }
+
+    if (!db) return null;
+    const matchRef = db.collection('matches').doc(cleanId);
+    const replayDocRef = matchRef.collection('replay').doc('data');
+    const [matchSnapshot, replayDocSnapshot] = await Promise.all([
+        matchRef.get(),
+        replayDocRef.get(),
+    ]);
+    if (!matchSnapshot.exists) return null;
+
+    const matchData = { id: matchSnapshot.id, ...matchSnapshot.data() };
+    let turns = [];
+    if (replayDocSnapshot.exists && Array.isArray(replayDocSnapshot.data()?.turns)) {
+        turns = replayDocSnapshot.data().turns;
+    } else if (Array.isArray(matchData.turns) && matchData.turns.length > 0) {
+        turns = matchData.turns;
+    } else {
+        // Legacy subcollection fallback for historical matches
+        const legacyTurnsSnapshot = await matchRef.collection('turns').orderBy('turnNumber', 'asc').limit(300).get();
+        turns = legacyTurnsSnapshot.docs.map((turn) => turn.data());
+    }
+    delete matchData.turns;
+
+    const result = { match: matchData, turns };
+    cacheReplayLru(cleanId, result);
+    return { ...result, source: 'firestore' };
+}
+
+app.get('/api/matches/:matchId/replay', async (req, res, next) => {
+    try {
+        const authorization = String(req.headers.authorization || '');
+        const token = authorization.startsWith('Bearer ') ? authorization.slice('Bearer '.length).trim() : '';
+        let decoded = null;
+        if (firebaseReady && auth) {
+            if (!token) return res.status(401).json({ error: 'Authentication required to view match replay.' });
+            decoded = await verifyPlayerToken(token);
+        }
+        const replay = await readReplayById(req.params.matchId);
+        if (!replay) return res.status(404).json({ error: 'Match not found.' });
+
+        if (decoded) {
+            const isAdmin = Boolean(decoded.email && isAdminEmail(decoded.email));
+            const isParticipant = Array.isArray(replay.match?.participantUids)
+                && replay.match.participantUids.includes(decoded.uid);
+            if (!isAdmin && !isParticipant) {
+                return res.status(403).json({ error: 'Only match participants can view this replay.' });
+            }
+        }
+        res.json(replay);
+    } catch (error) {
+        if (/token|auth/i.test(error?.message || '')) {
+            return res.status(401).json({ error: 'Authentication failed.' });
+        }
+        next(error);
+    }
+});
+
 app.get('/api/admin/matches/:matchId/replay', adminAuth, async (req, res, next) => {
     try {
-        if (USE_SQLITE_MATCHES && sqliteDb) {
-            const replay = sqliteReadReplay(String(req.params.matchId));
-            if (!replay) return res.status(404).json({ error: 'Match not found.' });
-            return res.json(replay);
-        }
-        if (!db) return res.status(503).json({ error: 'Replay storage is unavailable.' });
-        const matchRef = db.collection('matches').doc(String(req.params.matchId));
-        const [matchSnapshot, turnsSnapshot] = await Promise.all([
-            matchRef.get(),
-            matchRef.collection('turns').orderBy('turnNumber', 'asc').limit(1000).get(),
-        ]);
-        if (!matchSnapshot.exists) return res.status(404).json({ error: 'Match not found.' });
-        res.json({
-            match: { id: matchSnapshot.id, ...matchSnapshot.data() },
-            turns: turnsSnapshot.docs.map((turn) => turn.data()),
-        });
+        const replay = await readReplayById(req.params.matchId);
+        if (!replay) return res.status(404).json({ error: 'Match not found.' });
+        res.json(replay);
     } catch (error) {
         next(error);
     }
@@ -2323,7 +3095,13 @@ app.post('/api/admin/rooms/:roomId/action', adminAuth, async (req, res, next) =>
         const action = req.body?.action;
         if (action === 'close') {
             if (game.state === 'playing') {
-                await persistAdminEndedGame(game, { resultType: 'admin_closed' });
+                await recordReplayTurn(game, {
+                    actionType: 'admin_action',
+                    actorUid: req.admin?.uid || null,
+                    actorName: 'Admin',
+                    turnIndexBefore: game.turnIndex,
+                });
+                await completeAndEmitGameEnded(game, { resultType: 'admin_closed' });
             }
             emitRoomClosed(game, 'This room was closed by an administrator.');
         } else if (action === 'promote_host') {
@@ -2339,16 +3117,36 @@ app.post('/api/admin/rooms/:roomId/action', adminAuth, async (req, res, next) =>
             broadcastGameState(game);
         } else if (action === 'skip_turn') {
             if (game.state !== 'playing') return res.status(409).json({ error: 'Only active matches have a turn to skip.' });
+            const skippedUid = game.players[game.turnIndex]?.uid || null;
+            const turnIndexBefore = game.turnIndex;
+            const analysisContext = skippedUid ? captureReplayContext(game, skippedUid) : {};
             game.turnIndex = (game.turnIndex + 1) % game.players.length;
             game.pendingPenalty = 0;
             game.penaltyType = null;
             game.hasDrawnThisTurn = false;
+            await recordReplayTurn(game, {
+                actionType: 'admin_action',
+                actorUid: skippedUid,
+                actorName: 'Admin Skip',
+                turnIndexBefore,
+                analysisContext,
+            });
             broadcastGameState(game);
         } else if (action === 'force_draw') {
             if (game.state !== 'playing') return res.status(409).json({ error: 'Only active matches can draw cards.' });
             const player = game.players.find((entry) => entry.uid === req.body?.uid);
             if (!player) return res.status(400).json({ error: 'Target player is not in this room.' });
-            drawFromMarket(game, player.uid, Math.max(1, Math.min(5, Number(req.body?.count) || 1)));
+            const analysisContext = captureReplayContext(game, player.uid);
+            const drawnCards = drawFromMarket(game, player.uid, Math.max(1, Math.min(5, Number(req.body?.count) || 1)));
+            await recordReplayTurn(game, {
+                actionType: 'admin_action',
+                actorUid: player.uid,
+                actorName: player.name,
+                cardsDrawnCount: drawnCards.length,
+                drawnCards,
+                turnIndexBefore: game.turnIndex,
+                analysisContext,
+            });
             broadcastGameState(game);
         } else if (action === 'reshuffle_market') {
             if (game.state !== 'playing' || !Array.isArray(game.market)) return res.status(409).json({ error: 'The room has no active market to reshuffle.' });
@@ -2366,19 +3164,26 @@ app.post('/api/admin/rooms/:roomId/action', adminAuth, async (req, res, next) =>
             game.players = game.players.filter((entry) => entry.uid !== player.uid);
             if (!game.players.length) {
                 if (game.state === 'playing') {
-                    await persistAdminEndedGame(game, { resultType: 'admin_kick' });
-                    io.to(roomId).emit('game_ended', { roomId, winnerUid: null, resultType: 'admin_kick' });
+                    await recordReplayTurn(game, {
+                        actionType: 'admin_action',
+                        actorUid: player.uid,
+                        actorName: player.name,
+                        turnIndexBefore: game.turnIndex,
+                    });
+                    await completeAndEmitGameEnded(game, { resultType: 'admin_kick' });
                 }
                 delete activeGames[roomId];
-            }
-            else {
+            } else {
                 if (game.hostUid === player.uid) game.hostUid = game.players[0].uid;
                 if (game.state === 'playing') {
-                    game.state = 'ended';
-                    game.status = 'ended';
-                    game.winnerUid = game.players.length === 1 ? game.players[0].uid : null;
-                    await persistAdminEndedGame(game, { winnerUid: game.winnerUid, resultType: 'admin_kick' });
-                    io.to(roomId).emit('game_ended', { roomId, winnerUid: game.winnerUid, resultType: 'admin_kick' });
+                    const winnerUid = game.players.length === 1 ? game.players[0].uid : null;
+                    await recordReplayTurn(game, {
+                        actionType: 'admin_action',
+                        actorUid: player.uid,
+                        actorName: player.name,
+                        turnIndexBefore: game.turnIndex,
+                    });
+                    await completeAndEmitGameEnded(game, { winnerUid, resultType: 'admin_kick' });
                     delete activeGames[roomId];
                 } else broadcastRoom(game);
             }
@@ -2388,8 +3193,13 @@ app.post('/api/admin/rooms/:roomId/action', adminAuth, async (req, res, next) =>
             if (winnerUid && !game.players.some((entry) => entry.uid === winnerUid)) {
                 return res.status(400).json({ error: 'Winner must be a player in this room.' });
             }
-            await persistAdminEndedGame(game, { winnerUid, resultType: 'admin_forced' });
-            io.to(roomId).emit('game_ended', { roomId, winnerUid, resultType: 'admin_forced' });
+            await recordReplayTurn(game, {
+                actionType: 'admin_action',
+                actorUid: winnerUid,
+                actorName: 'Admin Force End',
+                turnIndexBefore: game.turnIndex,
+            });
+            await completeAndEmitGameEnded(game, { winnerUid, resultType: 'admin_forced' });
             delete activeGames[roomId];
         } else {
             return res.status(400).json({ error: 'Unknown room action.' });
@@ -2412,8 +3222,20 @@ app.use((req, res) => {
     res.status(404).json({ error: 'Route not found', path: req.originalUrl });
 });
 
-// Express Error Handler
+// Express Error Handler (with Firestore free-tier quota fallback)
 app.use((err, req, res, next) => {
+    if (err && (err.code === 8 || String(err.message || '').includes('RESOURCE_EXHAUSTED') || String(err.message || '').includes('Quota exceeded'))) {
+        log('[WARN]', `Firestore quota exceeded on ${req.path} - returning degraded payload.`);
+        return res.status(200).json({
+            degraded: true,
+            error: 'Firestore quota limit reached. Operating in degraded mode.',
+            players: [],
+            matches: [],
+            auditLogs: [],
+            securityLogs: [],
+            metrics: { activeMatches: Object.keys(activeGames).length, connectedPlayers: activeConnections.size },
+        });
+    }
     log('[ERR]', `Express error: ${err.message}`);
     res.status(500).json({ error: 'Internal server error' });
 });
@@ -2460,11 +3282,30 @@ io.on('connection', (socket) => {
             : (isNonEmptyString(playerData.uid, 200) ? playerData.uid.trim() : '');
         if (!uid) throw new Error('Unable to verify player identity.');
         const email = decoded?.email || '';
-        const name = playerData.name || decoded?.name || (email ? email.split('@')[0] : 'Player');
-        const photoURL = isNonEmptyString(playerData.photoURL, 2048) ? playerData.photoURL : (decoded?.picture || null);
+        const cached = getCachedPlayerProfile(uid);
+        const rawClientName = isNonEmptyString(playerData.displayName, 32)
+            ? playerData.displayName.trim()
+            : (isNonEmptyString(playerData.name, 32) ? playerData.name.trim() : '');
+        const name = rawClientName || cached?.displayName || decoded?.name || (email ? email.split('@')[0] : 'Player');
+        const fallbackPhoto = playerData.photoURL !== undefined
+            ? (isNonEmptyString(playerData.photoURL, 2048) ? playerData.photoURL : null)
+            : (cached?.photoURL ?? decoded?.picture ?? null);
         const isAdmin = Boolean(ADMIN_EMAIL && isAdminEmail(email));
         await assertPlayerAllowed(uid);
-        const cosmetics = await loadPlayerCosmetics(uid, photoURL);
+
+        const clientOverrides = {
+            displayName: name,
+            ...(playerData.photoURL !== undefined ? { photoURL: playerData.photoURL } : {}),
+            ...(playerData.avatarId !== undefined ? { avatarId: playerData.avatarId } : {}),
+            ...(playerData.avatarStyle !== undefined ? { avatarStyle: playerData.avatarStyle } : {}),
+            ...(playerData.avatarFrameId !== undefined ? { avatarFrameId: playerData.avatarFrameId } : {}),
+            ...(playerData.titleId !== undefined ? { titleId: playerData.titleId } : {}),
+            ...(playerData.badgeId !== undefined ? { badgeId: playerData.badgeId } : {}),
+            ...(playerData.cardBackId !== undefined ? { cardBackId: playerData.cardBackId } : {}),
+            ...(playerData.tableThemeId !== undefined ? { tableThemeId: playerData.tableThemeId } : {}),
+            ...(playerData.showcaseBadgeIds !== undefined ? { showcaseBadgeIds: playerData.showcaseBadgeIds } : {}),
+        };
+        const cosmetics = await loadPlayerCosmetics(uid, fallbackPhoto, clientOverrides);
         const profilePhoto = cosmetics.photoURL;
         delete cosmetics.photoURL;
         const ip = clientIp(socket);
@@ -2477,14 +3318,58 @@ io.on('connection', (socket) => {
         try {
             const decoded = firebaseReady ? await verifyPlayerToken(data?.idToken) : null;
             if (!decoded?.uid) throw new Error('Player authentication is required.');
+            const uid = decoded.uid;
             const email = decoded.email || '';
-            const name = decoded.name || (email ? email.split('@')[0] : 'Player');
-            const photoURL = decoded.picture || null;
+            const cached = getCachedPlayerProfile(uid);
+            const rawName = isNonEmptyString(data?.displayName, 32)
+                ? data.displayName.trim()
+                : (isNonEmptyString(data?.name, 32) ? data.name.trim() : '');
+            const name = rawName || cached?.displayName || decoded.name || (email ? email.split('@')[0] : 'Player');
+            const fallbackPhoto = data?.photoURL !== undefined
+                ? (isNonEmptyString(data.photoURL, 2048) ? data.photoURL : null)
+                : (cached?.photoURL ?? decoded.picture ?? null);
             const ip = clientIp(socket);
             const isAdmin = Boolean(ADMIN_EMAIL && isAdminEmail(email));
-            socket.playerData = { uid: decoded.uid, name, email, photoURL, isAdmin, ip };
-            trackConnection(socket, { uid: decoded.uid, name });
-            if (typeof callback === 'function') callback({ success: true });
+
+            const clientOverrides = {
+                displayName: name,
+                ...(data?.photoURL !== undefined ? { photoURL: data.photoURL } : {}),
+                ...(data?.avatarId !== undefined ? { avatarId: data.avatarId } : {}),
+                ...(data?.avatarStyle !== undefined ? { avatarStyle: data.avatarStyle } : {}),
+                ...(data?.avatarFrameId !== undefined ? { avatarFrameId: data.avatarFrameId } : {}),
+                ...(data?.titleId !== undefined ? { titleId: data.titleId } : {}),
+                ...(data?.badgeId !== undefined ? { badgeId: data.badgeId } : {}),
+                ...(data?.cardBackId !== undefined ? { cardBackId: data.cardBackId } : {}),
+                ...(data?.tableThemeId !== undefined ? { tableThemeId: data.tableThemeId } : {}),
+                ...(data?.showcaseBadgeIds !== undefined ? { showcaseBadgeIds: data.showcaseBadgeIds } : {}),
+            };
+            const sanitized = sanitizeCosmetics({ ...(cached || {}), ...clientOverrides }, fallbackPhoto);
+            cachePlayerProfile(uid, {
+                ...(cached || {}),
+                ...sanitized,
+                displayName: name,
+            });
+
+            socket.playerData = { uid, name, email, ...sanitized, isAdmin, ip };
+            trackConnection(socket, { uid, name });
+
+            // Sync live presence into any waiting room or queue entry
+            for (const qEntry of queue) {
+                if (qEntry.playerData?.uid === uid) {
+                    Object.assign(qEntry.playerData, socket.playerData);
+                }
+            }
+            for (const game of Object.values(activeGames)) {
+                if (game.state === 'waiting') {
+                    const seat = game.players.find((p) => p.uid === uid);
+                    if (seat) {
+                        Object.assign(seat, { name, ...sanitized });
+                        broadcastRoom(game);
+                    }
+                }
+            }
+
+            if (typeof callback === 'function') callback({ success: true, name, photoURL: sanitized.photoURL });
         } catch (error) {
             if (typeof callback === 'function') callback({ error: error.message || 'Player authentication failed.' });
         }
@@ -2698,10 +3583,14 @@ io.on('connection', (socket) => {
                 const decoded = await verifyPlayerToken(playerData.idToken);
                 uid = decoded.uid;
                 email = decoded.email || '';
-                name = playerData.name || decoded.name || (email ? email.split('@')[0] : 'Player');
-                photoURL = isNonEmptyString(playerData.photoURL, 2048)
-                    ? playerData.photoURL
-                    : (decoded.picture || null);
+                const cached = getCachedPlayerProfile(uid);
+                const rawName = isNonEmptyString(playerData.displayName, 32)
+                    ? playerData.displayName.trim()
+                    : (isNonEmptyString(playerData.name, 32) ? playerData.name.trim() : '');
+                name = rawName || cached?.displayName || decoded.name || (email ? email.split('@')[0] : 'Player');
+                photoURL = playerData.photoURL !== undefined
+                    ? (isNonEmptyString(playerData.photoURL, 2048) ? playerData.photoURL : null)
+                    : (cached?.photoURL ?? decoded.picture ?? null);
             } else {
                 if (!isNonEmptyString(playerData.name) || !isNonEmptyString(playerData.uid)) {
                     const errMsg = 'Name and uid are required when Firebase token is not provided.';
@@ -2715,7 +3604,19 @@ io.on('connection', (socket) => {
 
             const isAdmin = Boolean(ADMIN_EMAIL && isAdminEmail(email));
             await assertPlayerAllowed(uid);
-            const cosmetics = await loadPlayerCosmetics(uid, photoURL);
+            const clientOverrides = {
+                displayName: name,
+                ...(playerData.photoURL !== undefined ? { photoURL: playerData.photoURL } : {}),
+                ...(playerData.avatarId !== undefined ? { avatarId: playerData.avatarId } : {}),
+                ...(playerData.avatarStyle !== undefined ? { avatarStyle: playerData.avatarStyle } : {}),
+                ...(playerData.avatarFrameId !== undefined ? { avatarFrameId: playerData.avatarFrameId } : {}),
+                ...(playerData.titleId !== undefined ? { titleId: playerData.titleId } : {}),
+                ...(playerData.badgeId !== undefined ? { badgeId: playerData.badgeId } : {}),
+                ...(playerData.cardBackId !== undefined ? { cardBackId: playerData.cardBackId } : {}),
+                ...(playerData.tableThemeId !== undefined ? { tableThemeId: playerData.tableThemeId } : {}),
+                ...(playerData.showcaseBadgeIds !== undefined ? { showcaseBadgeIds: playerData.showcaseBadgeIds } : {}),
+            };
+            const cosmetics = await loadPlayerCosmetics(uid, photoURL, clientOverrides);
             const ip = clientIp(socket);
             socket.playerData = { uid, name, email, ...cosmetics, isAdmin, ip };
             trackConnection(socket, { uid, name });
@@ -2854,7 +3755,9 @@ io.on('connection', (socket) => {
             recordGameplayAction(socket, data, 'PLAY_CARD', {
                 card: { label: card.label, value: card.value, suit: card.suit },
             });
-            if (hand.length === 2 && !actor.calledLastCard) drawFromMarket(game, actor.uid, 1);
+            const lastCardDrawn = (hand.length === 2 && !actor.calledLastCard)
+                ? drawFromMarket(game, actor.uid, 1)
+                : [];
             hand.splice(cardIndex, 1);
             actor.calledLastCard = false;
             game.discardPile.push(card);
@@ -2862,6 +3765,7 @@ io.on('connection', (socket) => {
             if (wild) game.activeSuit = requestedShape;
             game.hasDrawnThisTurn = false;
             const totalPlayers = game.players.length;
+            let gmDrawnCount = 0;
             if (hand.length === 0) {
                 game.status = 'ended';
                 game.state = 'ended';
@@ -2873,7 +3777,9 @@ io.on('connection', (socket) => {
                 else if (cardValue === 1) { game.turnIndex = game.turnIndex; }
                 else if (cardValue === 8) { game.turnIndex = (game.turnIndex + 2) % totalPlayers; }
                 else if (cardValue === 14) {
-                    game.players.forEach((player) => { if (player.uid !== actor.uid) drawFromMarket(game, player.uid, 1); });
+                    game.players.forEach((player) => {
+                        if (player.uid !== actor.uid) gmDrawnCount += drawFromMarket(game, player.uid, 1).length;
+                    });
                     game.turnIndex = next;
                 } else if (wild) {
                     game.turnIndex = next;
@@ -2885,18 +3791,17 @@ io.on('connection', (socket) => {
 
             game.announcedShape = null;
             game.turnSerial = (game.turnSerial || 0) + 1;
-            void recordReplayTurn(game, {
-                actionType: wild ? 'whot' : 'play',
+            await recordReplayTurn(game, {
+                actionType: wild ? 'call_whot' : 'play_card',
                 actorUid: actor.uid,
                 actorName: actor.name,
-                card,
-                requestedShape: wild ? requestedShape : null,
+                cardPlayed: card,
+                declaredSuit: wild ? requestedShape : null,
+                cardsDrawnCount: lastCardDrawn.length || gmDrawnCount,
+                drawnCards: lastCardDrawn,
                 turnIndexBefore,
                 analysisContext,
             });
-            if (hand.length === 0) {
-                await finalizeReplayMatch(game, { winnerUid: actor.uid, resultType: 'normal' });
-            }
             socket.to(data.roomId).emit('opponent_played_card', {
                 roomId: data.roomId,
                 playerId: actor.uid,
@@ -2906,7 +3811,11 @@ io.on('connection', (socket) => {
                 nextTurnIndex: game.turnIndex,
             });
             if (hand.length === 0) {
-                io.to(data.roomId).emit('game_ended', { roomId: data.roomId, winnerUid: actor.uid });
+                await completeAndEmitGameEnded(game, { winnerUid: actor.uid, resultType: 'normal' });
+                broadcastGameState(game);
+                delete activeGames[data.roomId];
+                log('[END]', `Game ended in ${data.roomId}. Room closed.`);
+                return;
             }
             broadcastGameState(game);
         } catch (err) { log('[ERR]', `play_card error: ${err.message}`); }
@@ -2926,18 +3835,19 @@ io.on('connection', (socket) => {
             const wasPenalty = game.pendingPenalty > 0;
             const analysisContext = captureReplayContext(game, actor.uid);
             recordGameplayAction(socket, data, wasPenalty ? 'PENALTY_DRAW' : 'DRAW_CARD', { count });
-            drawFromMarket(game, actor.uid, count);
+            const drawnCards = drawFromMarket(game, actor.uid, count);
             actor.calledLastCard = false;
             game.pendingPenalty = 0;
             game.penaltyType = null;
             game.hasDrawnThisTurn = false;
             game.turnIndex = (game.turnIndex + 1) % game.players.length;
             game.turnSerial = (game.turnSerial || 0) + 1;
-            void recordReplayTurn(game, {
-                actionType: wasPenalty ? 'penalty_draw' : 'draw',
+            await recordReplayTurn(game, {
+                actionType: 'draw_card',
                 actorUid: actor.uid,
                 actorName: actor.name,
-                penaltyAmount: wasPenalty ? count : null,
+                cardsDrawnCount: drawnCards.length,
+                drawnCards,
                 turnIndexBefore,
                 analysisContext,
             });
@@ -2960,8 +3870,8 @@ io.on('connection', (socket) => {
         game.hasDrawnThisTurn = false;
         game.turnIndex = (game.turnIndex + 1) % game.players.length;
         game.turnSerial = (game.turnSerial || 0) + 1;
-        void recordReplayTurn(game, {
-            actionType: 'pass',
+        await recordReplayTurn(game, {
+            actionType: 'pass_turn',
             actorUid: turn.actor.uid,
             actorName: turn.actor.name,
             turnIndexBefore,
@@ -2970,35 +3880,35 @@ io.on('connection', (socket) => {
         broadcastGameState(game);
     });
 
-    socket.on('call_last_card', (data) => {
+    socket.on('call_last_card', async (data) => {
         const turn = activeGameForTurn(data);
         if (!turn || (turn.game.handsByUid[turn.actor.uid] || []).length !== 2) {
             emitActionError(socket, 'Call Last Card when you have exactly two cards.', 'game_action_error');
             return;
         }
+        const analysisContext = captureReplayContext(turn.game, turn.actor.uid);
         turn.actor.calledLastCard = !turn.actor.calledLastCard;
         recordGameplayAction(socket, data, 'CALL_LAST_CARD');
+        await recordReplayTurn(turn.game, {
+            actionType: 'call_last_card',
+            actorUid: turn.actor.uid,
+            actorName: turn.actor.name,
+            turnIndexBefore: turn.game.turnIndex,
+            analysisContext,
+        });
         broadcastGameState(turn.game);
     });
 
     socket.on('call_whot', async (data) => {
         const turn = activeGameForTurn(data);
-        const shape = data.namedSuit || data.newShape;
-        const whotInHand = turn && (turn.game.handsByUid[turn.actor.uid] || []).some((card) => card.id === data.cardId && card.value === 20);
+        const shape = String(data.namedSuit || data.newShape || '').toLowerCase();
+        const whotInHand = turn && (turn.game.handsByUid[turn.actor.uid] || []).some((card) => card.id === data.cardId && cardNumber(card) === 20);
         if (!turn || !whotInHand || !['circles', 'triangles', 'crosses', 'squares', 'stars'].includes(shape)) {
             emitActionError(socket, 'Invalid Whot shape call.', 'game_action_error');
             return;
         }
         turn.game.announcedShape = { uid: turn.actor.uid, shape };
-        recordGameplayAction(socket, data, 'CALL_WHOT', { requestedShape: String(shape).toLowerCase() });
-        void recordReplayTurn(turn.game, {
-            actionType: 'whot',
-            actorUid: turn.actor.uid,
-            actorName: turn.actor.name,
-            requestedShape: shape,
-            turnIndexBefore: turn.game.turnIndex,
-            analysisContext: captureReplayContext(turn.game, turn.actor.uid),
-        });
+        recordGameplayAction(socket, data, 'CALL_WHOT', { requestedShape: shape });
         socket.to(data.roomId).emit('opponent_called_whot', { roomId: data.roomId, playerId: turn.actor.uid, namedSuit: shape });
     });
 
@@ -3008,7 +3918,7 @@ io.on('connection', (socket) => {
             return;
         }
         metrics.voiceEventsRelayed += 1;
-        socket.to(data.roomId).emit('voice_offer', { roomId: data.roomId, sdp: data.sdp });
+        socket.to(data.roomId).emit('voice_offer', { roomId: data.roomId, fromUid: socket.playerData?.uid || null, sdp: data.sdp });
     });
 
     socket.on('voice_ready', (data) => {
@@ -3016,7 +3926,7 @@ io.on('connection', (socket) => {
             emitActionError(socket, 'Invalid voice readiness signal or room membership.');
             return;
         }
-        socket.to(data.roomId).emit('voice_ready', { roomId: data.roomId });
+        socket.to(data.roomId).emit('voice_ready', { roomId: data.roomId, fromUid: socket.playerData?.uid || null });
     });
 
     socket.on('voice_answer', (data) => {
@@ -3025,7 +3935,7 @@ io.on('connection', (socket) => {
             return;
         }
         metrics.voiceEventsRelayed += 1;
-        socket.to(data.roomId).emit('voice_answer', { roomId: data.roomId, sdp: data.sdp });
+        socket.to(data.roomId).emit('voice_answer', { roomId: data.roomId, fromUid: socket.playerData?.uid || null, sdp: data.sdp });
     });
 
     socket.on('ice_candidate', (data) => {
@@ -3034,15 +3944,14 @@ io.on('connection', (socket) => {
             return;
         }
         metrics.voiceEventsRelayed += 1;
-        socket.to(data.roomId).emit('ice_candidate', { roomId: data.roomId, candidate: data.candidate });
+        socket.to(data.roomId).emit('ice_candidate', { roomId: data.roomId, fromUid: socket.playerData?.uid || null, candidate: data.candidate });
     });
 
     socket.on('game_over', async (data) => {
         try {
             if (!validateRoomAction(data)) return;
-
             const game = activeGames[data.roomId];
-            if (game.ending) return;
+            if (!game || game.ending || game.endedEmitted) return;
             const winnerUid = game.winnerUid;
             if (game.state !== 'ended' || game.status !== 'ended'
                 || !isNonEmptyString(winnerUid, 200)
@@ -3050,88 +3959,7 @@ io.on('connection', (socket) => {
                 emitActionError(socket, 'The server has not confirmed this game result.');
                 return;
             }
-            game.ending = true;
-
-            const handPoints = Object.fromEntries((game.matchPlayers || game.players).map((player) => [
-                player.uid,
-                calculateHandPoints(game.handsByUid?.[player.uid] || []),
-            ]));
-            io.to(data.roomId).emit('game_ended', {
-                roomId: data.roomId,
-                winnerUid,
-                matchId: game.matchId || null,
-                handPoints,
-            });
-
-            await finalizeReplayMatch(game, { winnerUid, resultType: 'normal' });
-            metrics.gamesCompleted += 1;
-            if (!USE_SQLITE_MATCHES && db && FieldValue && game && game.ranked !== false) {
-                try {
-                    const happyHourMultiplier = happyHourIsActive() ? happyHour.multiplier : 1;
-                    const playersByUid = new Map(
-                        game.players
-                            .filter((player) => !player.isBot && isNonEmptyString(player.uid, 200))
-                            .map((player) => [player.uid, player])
-                    );
-                    const players = [...playersByUid.values()];
-                    const userRefs = players.map((player) => db.collection('users').doc(player.uid));
-                    const matchRef = game.matchId
-                        ? db.collection('matches').doc(game.matchId)
-                        : db.collection('matches').doc();
-                    const updatedAt = new Date().toISOString();
-
-                    await db.runTransaction(async (transaction) => {
-                        const userSnapshots = await Promise.all(userRefs.map((userRef) => transaction.get(userRef)));
-                        if (matchRef) transaction.set(matchRef, {
-                            roomId: data.roomId,
-                            players: game.matchPlayers || game.players.map((player) => ({
-                                    uid: player.uid,
-                                    name: player.name,
-                                    ...(player.photoURL ? { photoURL: player.photoURL } : {}),
-                                })),
-                            participantUids: (game.matchPlayers || game.players).map((player) => player.uid),
-                            winnerUid,
-                            rankingPointsMultiplier: happyHourMultiplier,
-                                ...(!game.matchId ? { createdAt: FieldValue.serverTimestamp() } : {}),
-                            playedAt: FieldValue.serverTimestamp(),
-                            ranked: true,
-                        }, { merge: true });
-
-                        userRefs.forEach((userRef, index) => {
-                            const player = players[index];
-                            const userData = userSnapshots[index].exists ? userSnapshots[index].data() : {};
-                            const isWinner = player.uid === winnerUid;
-                            const winStreak = typeof userData.winStreak === 'number' ? userData.winStreak : 0;
-                            const bestWinStreak = typeof userData.bestWinStreak === 'number' ? userData.bestWinStreak : 0;
-                            const progression = progressionForMatch(userData, isWinner);
-                            const currentElo = typeof userData.rating === 'number' ? userData.rating : 1200;
-                            const eloDelta = isWinner ? (happyHourMultiplier > 1 ? 30 : 20) : -12;
-                            const nextElo = Math.max(800, Math.min(2200, currentElo + eloDelta));
-                            transaction.set(userRef, {
-                                uid: player.uid,
-                                displayName: player.name,
-                                ...(player.email ? { email: player.email } : {}),
-                                ...(player.photoURL ? { photoURL: player.photoURL } : {}),
-                                wins: FieldValue.increment(isWinner ? 1 : 0),
-                                losses: FieldValue.increment(isWinner ? 0 : 1),
-                                matchesPlayed: FieldValue.increment(1),
-                                winStreak: isWinner ? FieldValue.increment(1) : 0,
-                                bestWinStreak: isWinner ? Math.max(bestWinStreak, winStreak + 1) : bestWinStreak,
-                                rankingPoints: FieldValue.increment(isWinner ? happyHourMultiplier : 0),
-                                happyHourWins: FieldValue.increment(isWinner && happyHourMultiplier > 1 ? 1 : 0),
-                                xp: FieldValue.increment(progression.xpEarned),
-                                achievementsUnlocked: progression.achievementsUnlocked,
-                                updatedAt,
-                                lastPlayedAt: updatedAt,
-                            }, { merge: true });
-                        });
-                    });
-                    log('[SAVE]', `Match and leaderboard stats saved: ${data.roomId}`);
-                } catch (saveErr) {
-                    log('[WARN]', `Failed to save match and stats: ${saveErr.message}`);
-                }
-            }
-
+            await completeAndEmitGameEnded(game, { winnerUid, resultType: 'normal' });
             delete activeGames[data.roomId];
             log('[END]', `Game ended in ${data.roomId}. Room closed.`);
         } catch (err) {
@@ -3371,21 +4199,18 @@ io.on('connection', (socket) => {
                 }
 
                 if (game.state === 'playing' && game.players.length === 1) {
-                    game.state = 'ended';
-                    game.status = 'ended';
-                    game.winnerUid = game.players[0].uid;
+                    const winnerUid = game.players[0].uid;
                     try {
                         await recordReplayTurn(game, {
-                            actionType: 'disconnect',
+                            actionType: 'disconnect_forfeit',
                             actorUid: player.uid,
                             actorName: player.name,
                             turnIndexBefore: game.turnIndex,
                         });
-                        await persistAdminEndedGame(game, { winnerUid: game.players[0].uid, resultType: 'disconnect_forfeit' });
+                        await completeAndEmitGameEnded(game, { winnerUid, resultType: 'disconnect_forfeit' });
                     } catch (error) {
                         log('[WARN]', `Disconnect result persistence failed: ${error.message}`);
                     }
-                    io.to(roomId).emit('game_ended', { roomId, winnerUid: game.players[0].uid, matchId: game.matchId || null });
                     broadcastRoom(game);
                     delete activeGames[roomId];
                     break;
@@ -3428,6 +4253,8 @@ io.on('connection', (socket) => {
 
     socket.onAny((event) => {
         const knownEvents = [
+            'register_player_presence',
+            'resume_game',
             'join_queue',
             'create_room',
             'join_room',
@@ -3440,12 +4267,22 @@ io.on('connection', (socket) => {
             'pass_turn',
             'call_last_card',
             'call_whot',
+            'player_emote',
             'voice_offer',
             'voice_ready',
             'voice_answer',
             'ice_candidate',
             'game_over',
             'get_admin_data',
+            'get_security_logs',
+            'admin_authenticate',
+            'admin_ping',
+            'admin_simulate_traffic',
+            'admin_send_direct_warning',
+            'admin_spectate_room',
+            'admin_stop_spectating',
+            'admin_ban_user',
+            'admin_unban_user',
             'disconnect',
         ];
         if (!knownEvents.includes(event)) {
@@ -3486,7 +4323,7 @@ featureFlagsReady.then(() => {
         log('', `Whot Backend Server running on http://localhost:${PORT}`);
         log(
             'ℹ',
-            'REST: /  /health  /api/stats  /api/admin/* (Firebase administrator token required)'
+            'REST: /  /health  /api/stats  /api/matches/:id/replay  /api/admin/*'
         );
 
         startSelfPing();
@@ -3494,91 +4331,4 @@ featureFlagsReady.then(() => {
 }).catch((error) => {
     log('[ERR]', `Server startup failed: ${error.message}`);
     process.exit(1);
-});
-
-
-// --- FIRESTORE QUOTA 500 FALLBACK MIDDLEWARE ---
-const RESOURCE_EXHAUSTED_FALLBACK = (err, req, res, next) => {
-  if (err && (err.code === 8 || err.message?.includes('RESOURCE_EXHAUSTED') || err.message?.includes('Quota exceeded'))) {
-    console.warn('[WARN] Intercepted Firestore quota error on ' + req.path + ' - returning degraded status 200 payload.');
-    return res.status(200).json({
-      degraded: true,
-      error: 'Firestore quota exceeded. System operating in degraded mode.',
-      players: [],
-      auditLogs: [],
-      securityLogs: [],
-      metrics: { activeMatches: 0, connectedPlayers: 0 }
-    });
-  }
-  next(err);
-};
-app.use('/api/admin', RESOURCE_EXHAUSTED_FALLBACK);
-
-
-// --- EXPRESS FIRESTORE QUOTA 500 INTERCEPTOR ---
-app.use((err, req, res, next) => {
-  // EXPRESS_QUOTA_PROTECTION
-  if (err && (err.code === 8 || err.message?.includes('RESOURCE_EXHAUSTED') || err.message?.includes('Quota exceeded'))) {
-    console.warn('[WARN] Quota exceeded on ' + req.path + ' - returning degraded HTTP 200 payload.');
-    return res.status(200).json({
-      degraded: true,
-      error: 'Firestore quota limit reached. Operating in degraded mode.',
-      players: [],
-      auditLogs: [],
-      securityLogs: [],
-      matches: [],
-      metrics: { activeMatches: 0, connectedPlayers: 0 }
-    });
-  }
-  next(err);
-});
-
-
-// EXPRESS_QUOTA_FALLBACK_MARK
-app.use(function (err, req, res, next) {
-  if (err && (err.code === 8 || String(err.message || '').includes('RESOURCE_EXHAUSTED') || String(err.message || '').includes('Quota exceeded'))) {
-    return res.status(200).json({
-      degraded: true,
-      error: 'Firestore quota limit reached. System running in degraded mode.',
-      players: [],
-      matches: [],
-      auditLogs: [],
-      securityLogs: [],
-      metrics: { activeMatches: 0, connectedPlayers: 0 }
-    });
-  }
-  return next(err);
-});
-
-// --- ADMIN VOICE BROADCAST ENDPOINT & SOCKET FANOUT ---
-
-
-
-// --- SERVICE FLAGS API ROUTES (RAM-BACKED) ---
-app.get('/api/admin/flags', adminAuth, (req, res) => {
-  res.json({ flags: SYSTEM_FLAGS_RAM, matchmakingPaused: MATCHMAKING_PAUSED_RAM });
-});
-
-app.post('/api/admin/flags', adminAuth, (req, res) => {
-  const { flags, matchmakingPaused } = req.body || {};
-  if (flags && typeof flags === 'object') {
-    SYSTEM_FLAGS_RAM = { ...SYSTEM_FLAGS_RAM, ...flags };
-  }
-  if (typeof matchmakingPaused === 'boolean') {
-    MATCHMAKING_PAUSED_RAM = matchmakingPaused;
-  }
-  console.log('[FLAGS] Updated Service Flags in RAM:', SYSTEM_FLAGS_RAM);
-  res.json({ flags: SYSTEM_FLAGS_RAM, matchmakingPaused: MATCHMAKING_PAUSED_RAM });
-});
-
-app.post('/api/admin/matchmaking/pause', adminAuth, (req, res) => {
-  MATCHMAKING_PAUSED_RAM = !MATCHMAKING_PAUSED_RAM;
-  console.log('[FLAGS] Matchmaking paused state toggled:', MATCHMAKING_PAUSED_RAM);
-  res.json({ matchmakingPaused: MATCHMAKING_PAUSED_RAM, flags: SYSTEM_FLAGS_RAM });
-});
-
-app.post('/api/admin/matchmaking/clear', adminAuth, (req, res) => {
-  if (Array.isArray(queue)) queue.length = 0;
-  console.log('[FLAGS] Matchmaking queue cleared');
-  res.json({ queueSize: 0, success: true });
 });
