@@ -2139,16 +2139,24 @@ async function assertPlayerAllowed(uid) {
 const DEFAULT_SETTINGS = { minPlayers: 2, maxPlayers: 6, startingHandSize: 6, decks: 1 };
 const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || process.env.VITE_ADMIN_EMAIL || '').trim().toLowerCase();
 const CARD_RANKS = {
-    circles: [1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 14],
-    triangles: [1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 14],
-    crosses: [1, 2, 3, 5, 7, 8, 10, 11, 12, 14],
-    squares: [1, 2, 3, 5, 7, 8, 10, 11, 12, 14],
+    circles: [1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 13, 14],
+    triangles: [1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 13, 14],
+    crosses: [1, 2, 3, 5, 7, 10, 11, 13, 14],
+    squares: [1, 2, 3, 5, 7, 10, 11, 13, 14],
     stars: [1, 2, 3, 4, 5, 7, 8],
 };
 const ACTION_LABELS = { 1: 'HOLD ON', 2: 'PICK TWO', 5: 'PICK THREE', 8: 'SUSPENSION', 14: 'GENERAL MARKET', 20: 'WHOT' };
 function cardNumber(card) { return Number(card?.value ?? card?.number); }
 function cardShape(card) { return String(card?.suit ?? card?.shape ?? '').toLowerCase(); }
 function isWildCard(card) { return card?.isWild === true || cardNumber(card) === 20; }
+function getSuspensionTurnIndex(currentIndex, playerCount, card) {
+    const skippedPlayers = cardShape(card) === 'stars' ? 2 : 1;
+    return (currentIndex + skippedPlayers + 1) % playerCount;
+}
+function getInitialSuspensionTurnIndex(currentIndex, playerCount, card) {
+    const skippedPlayers = cardShape(card) === 'stars' ? 2 : 1;
+    return (currentIndex + skippedPlayers) % playerCount;
+}
 function calculateCardPoints(card) {
     if (!card) return 0;
     const val = cardNumber(card);
@@ -2412,7 +2420,7 @@ function scheduleBotTurn(room) {
             legalCards.sort((left, right) => Number(isWildCard(left)) - Number(isWildCard(right))
                 || Number([2, 5].includes(cardNumber(right))) - Number([2, 5].includes(cardNumber(left))));
             const card = legalCards[0];
-            const lastCardDrawn = (hand.length === 2 && !bot.calledLastCard) ? drawFromMarket(room, bot.uid, 1) : [];
+            const lastCardDrawn = (hand.length === 2 && !bot.calledLastCard) ? drawFromMarket(room, bot.uid, 2) : [];
             hand.splice(hand.indexOf(card), 1);
             room.discardPile.push(card);
             room.playedCount += 1;
@@ -2442,7 +2450,7 @@ function scheduleBotTurn(room) {
             } else if (value === 1) {
                 room.turnIndex = room.turnIndex;
             } else if (value === 8) {
-                room.turnIndex = (room.turnIndex + 2) % room.players.length;
+                room.turnIndex = getSuspensionTurnIndex(room.turnIndex, room.players.length, card);
             } else if (value === 14) {
                 room.players.filter((player) => player.uid !== bot.uid).forEach((player) => drawFromMarket(room, player.uid, 1));
                 room.turnIndex = next;
@@ -2546,7 +2554,8 @@ async function startBotFilledMatch(entry) {
     room.turnIndex = 0;
     if (deal.discardTop.value === 2) { room.pendingPenalty = 2; room.penaltyType = 'two'; }
     else if (deal.discardTop.value === 5) { room.pendingPenalty = 3; room.penaltyType = 'three'; }
-    else if (deal.discardTop.value === 14) drawFromMarket(room, bot.uid, 1);
+    else if (deal.discardTop.value === 8) room.turnIndex = getInitialSuspensionTurnIndex(room.turnIndex, room.players.length, deal.discardTop);
+    else if (deal.discardTop.value === 14) room.players.filter((player) => player.uid !== room.players[room.turnIndex].uid).forEach((player) => drawFromMarket(room, player.uid, 1));
     metrics.gamesStarted += 1;
     metrics.lastGameAt = new Date().toISOString();
     try { await createReplayMatch(room); } catch (error) { log('[WARN]', `Bot match replay initialization failed: ${error.message}`); }
@@ -2556,8 +2565,8 @@ async function startBotFilledMatch(entry) {
         players: publicRoom(room).players,
         settings: room.settings,
         startingPlayerIndex: room.turnIndex,
-        startingPlayerUid: human.uid,
-        startsFirst: true,
+        startingPlayerUid: room.players[room.turnIndex].uid,
+        startsFirst: room.players[room.turnIndex].uid === human.uid,
         discardTop: deal.discardTop,
         marketCount: deal.marketCount,
         gameState: gameSnapshot(room),
@@ -3511,7 +3520,7 @@ io.on('connection', (socket) => {
         const deal = createDeal(room);
         if (deal.discardTop.value === 2) { room.pendingPenalty = 2; room.penaltyType = 'two'; }
         else if (deal.discardTop.value === 5) { room.pendingPenalty = 3; room.penaltyType = 'three'; }
-        else if (deal.discardTop.value === 8) room.turnIndex = (room.turnIndex + 2) % playerCount;
+        else if (deal.discardTop.value === 8) room.turnIndex = getInitialSuspensionTurnIndex(room.turnIndex, playerCount, deal.discardTop);
         else if (deal.discardTop.value === 14) room.players.forEach((player) => { if (player.uid !== room.players[room.turnIndex].uid) drawFromMarket(room, player.uid, 1); });
         metrics.gamesStarted += 1;
         metrics.lastGameAt = new Date().toISOString();
@@ -3756,7 +3765,7 @@ io.on('connection', (socket) => {
                 card: { label: card.label, value: card.value, suit: card.suit },
             });
             const lastCardDrawn = (hand.length === 2 && !actor.calledLastCard)
-                ? drawFromMarket(game, actor.uid, 1)
+                ? drawFromMarket(game, actor.uid, 2)
                 : [];
             hand.splice(cardIndex, 1);
             actor.calledLastCard = false;
@@ -3775,7 +3784,7 @@ io.on('connection', (socket) => {
                 if (cardValue === 2) { game.pendingPenalty += 2; game.penaltyType = 'two'; game.turnIndex = next; }
                 else if (cardValue === 5) { game.pendingPenalty += 3; game.penaltyType = 'three'; game.turnIndex = next; }
                 else if (cardValue === 1) { game.turnIndex = game.turnIndex; }
-                else if (cardValue === 8) { game.turnIndex = (game.turnIndex + 2) % totalPlayers; }
+                else if (cardValue === 8) { game.turnIndex = getSuspensionTurnIndex(game.turnIndex, totalPlayers, card); }
                 else if (cardValue === 14) {
                     game.players.forEach((player) => {
                         if (player.uid !== actor.uid) gmDrawnCount += drawFromMarket(game, player.uid, 1).length;
